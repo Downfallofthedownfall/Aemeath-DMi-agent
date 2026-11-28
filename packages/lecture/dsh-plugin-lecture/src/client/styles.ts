@@ -17,6 +17,10 @@ const STYLE_ID = 'aemeath-lecture-style';
 
 export const LECTURE_CLASS = 'aem-lec';
 
+/** 停靠形态：课堂是右侧停靠面板；exercise 的工作台铺满（见 workbenchCss）。 */
+const DOCK_RIGHT = 'top: 0; right: 0; bottom: 0;\n  width: min(420px, 92vw);';
+const DOCK_FILL = 'inset: 0;\n  width: 100%;\n  height: 100%;';
+
 const CSS = `
 .${LECTURE_CLASS} {
   /* —— 质感层（与记忆工作区同一套数值，保证观感一致） —— */
@@ -56,8 +60,7 @@ const CSS = `
 
   /* —— 形态：右侧停靠面板（不是全屏层） —— */
   position: fixed;
-  top: 0; right: 0; bottom: 0;
-  width: min(420px, 92vw);
+  ${DOCK_RIGHT}
   z-index: 2147482000;
   display: flex;
   flex-direction: column;
@@ -962,8 +965,14 @@ const CSS = `
   color: var(--aem-accent);
 }
 
-/* —— 侧栏入口按钮（不在 .aem-lec 下：它挂在宿主侧栏底部）——
-   与 ui 插件 de-dsh.ts §7.4、exercise 插件的同名规则一字不差：三个入口外观一致，
+`;
+
+/**
+ * 侧栏入口按钮（全局类，不在工作台根类下）。exercise 插件复用同一份（见 workbenchCss 的注释）。
+ */
+export const LAUNCHER_CSS = `
+/* —— 侧栏入口按钮（不在工作台根类下：它挂在宿主侧栏底部）——
+   与 ui 插件 de-dsh.ts §7.4 的同名规则一字不差（exercise 直接复用本常量）：三个入口外观一致，
    且本插件单独运行（没有 ui 插件）时按钮仍有样式。 */
 .aem-launcher {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -983,12 +992,27 @@ const CSS = `
 .aem-launcher__label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 `;
 
+/**
+ * 工作台的整套样式，换一个根类名给别的插件用（exercise：`workbenchCss('aem-ex', 'fill')`）。
+ *
+ * 为什么由 lecture 提供：exercise 的工作台当初是"整份照抄 lecture"（用户定案），
+ * 抄过去的 170 条规则此后一直一字不差，两份要同步改 —— 现在只留这一份。
+ * 根类名和入场动画名都由 `aem-lec` 派生（.aem-lec / aem-lec-in），整体替换即可；
+ * 课堂专有的几条（MathLive 公式）挂在 .lec-math-inline / .lec-md-p / .lec-md-li 下，
+ * exercise 不用这些类名（它的公式是 .ex-math-* / .ex-md-*），带着无害。
+ * 改这份样式时两个插件都要看一眼。
+ */
+export function workbenchCss(rootClass: string, dock: 'right' | 'fill' = 'right'): string {
+  const css = CSS.split(LECTURE_CLASS).join(rootClass);
+  return dock === 'fill' ? css.replace(DOCK_RIGHT, DOCK_FILL) : css;
+}
+
 /** 注入（幂等：同 id 已存在则跳过）。 */
 export function injectLectureStyles(): void {
   if (typeof document === 'undefined') return;
   if (document.getElementById(STYLE_ID)) return;
   const el = document.createElement('style');
   el.id = STYLE_ID;
-  el.textContent = CSS;
+  el.textContent = CSS + LAUNCHER_CSS;
   document.head.appendChild(el);
 }

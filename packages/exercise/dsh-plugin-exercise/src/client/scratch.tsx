@@ -21,6 +21,7 @@ import type { ComputeResultView } from './compute-panel.tsx';
 import { ProblemTools, type AskResult } from './problem-tools.tsx';
 import { SymbolPanel } from './symbol-palette.tsx';
 import { useT } from './i18n.ts';
+import { pdfTooLarge, prepareImageUpload } from './upload.ts';
 
 const SCRATCH_COURSE = '_scratch';
 const SCRATCH_SHEET = 'ub01';
@@ -123,10 +124,15 @@ export function ScratchWorkspace({ onToast }: ScratchWorkspaceProps): JSX.Elemen
 
   /** 上传题目：图片 → 存成 problem 角色的附图；PDF → 抽文本 + 前两页当页面截图。 */
   const uploadProblem = async (file: File): Promise<void> => {
+    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+    const tooLarge = isPdf ? pdfTooLarge(file) : null;
+    if (tooLarge) {
+      onToast(t('exercise.upload.pdfTooLarge', tooLarge));
+      return;
+    }
     setBusy(true);
     try {
-      const base64 = await fileToBase64(file);
-      const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+      const base64 = isPdf ? await fileToBase64(file) : await prepareImageUpload(file);
       if (isPdf) {
         const r = await apiPost<{ sheet: SheetView; text_length?: number; pages?: number }>('import_scratch_pdf', {
           base64,
@@ -157,7 +163,7 @@ export function ScratchWorkspace({ onToast }: ScratchWorkspaceProps): JSX.Elemen
   const attachImage = async (file: File): Promise<void> => {
     setBusy(true);
     try {
-      const base64 = await fileToBase64(file);
+      const base64 = await prepareImageUpload(file);
       const r = await apiPost<{ sheet: SheetView }>('add_attachment', {
         course_id: SCRATCH_COURSE,
         sheet_id: SCRATCH_SHEET,

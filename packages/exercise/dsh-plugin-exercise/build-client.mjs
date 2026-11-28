@@ -5,12 +5,14 @@
 // dsh-plugin-lecture 的 build.mjs 同款做法：esbuild + cjs + banner/footer 包装。
 // 外部依赖（react / @deepseek-ai/*）由浏览器 module 表在运行时解析。
 //
-// ⚠️ 与 lecture 的差异：本 Bundle 也把 mathlive 打进 client.js 吗？
-//    不。mathlive 走**动态 import**（见 client/math.tsx），由 esbuild 单独
-//    切一个 chunk 反而不稳（ModuleLoader 只认单文件 factory），
-//    所以 mathlive 被 esbuild 静态内联进 client.js —— 与 lecture 一致。
-//    公式渲染器只在真有 `$...$` 时才被调用，但包体确实变大（~800KB）。
-//    这是既有约定（lecture 也是这么做的），保持一致。
+// KaTeX **不进** client.js（2026-11-28）：
+//   主 agent 每次启动都要加载本插件的 client.js（侧栏入口在里面），早先 KaTeX 被静态
+//   内联进来，占了 60% 的体积，而不打开习题界面根本用不到。现在：
+//   · 前端构建里把 `katex` 重定向到 src/client/katex-runtime.ts（一个转发壳）；
+//     host 侧代码（pdf-math / 检查）不受影响，仍用真正的 katex 包。
+//   · KaTeX 本体另打一份 lib/katex.mjs（ESM、压缩），assets 路由提供，
+//     打开工作台时原生 import() 一次（ModuleLoader 只认单文件 factory，所以不能拆 chunk）。
+//   · 两份产物都 minify。
 // ============================================================
 import { build } from 'esbuild';
 import { readFileSync, existsSync } from 'node:fs';
@@ -23,6 +25,15 @@ const ID = pkg.name;
 
 const external = ['react', 'react/*', 'react-dom', 'react-dom/*', '@deepseek-ai/*'];
 const outPath = join(here, 'lib/client.js');
+const katexOutPath = join(here, 'lib/katex.mjs');
+
+/** 前端构建里的 `katex` → 按需加载的转发壳（见 src/client/katex-runtime.ts）。 */
+const katexRuntime = {
+  name: 'katex-runtime',
+  setup(b) {
+    b.onResolve({ filter: /^katex$/ }, () => ({ path: join(here, 'src/client/katex-runtime.ts') }));
+  },
+};
 
 try {
   await build({
@@ -34,6 +45,8 @@ try {
     target: ['es2022'],
     jsx: 'automatic',
     external,
+    minify: true,
+    plugins: [katexRuntime],
     banner: {
       js: `window.__ModuleLoader__.load({ id: ${JSON.stringify(ID)}, factory: (require) => {
 var module = { exports: {} };
@@ -48,6 +61,20 @@ Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });`,
     logLevel: 'info',
   });
   console.log(`[dsh-plugin-exercise] client bundle 已产出: lib/client.js (${ID})`);
+  // KaTeX 本体（浏览器按需 import；见 src/assets.ts 的 katex.mjs 路由）
+  await build({
+    stdin: { contents: "export { default } from 'katex';", resolveDir: here, loader: 'js', sourcefile: 'katex-entry.js' },
+    outfile: katexOutPath,
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: ['es2022'],
+    minify: true,
+    legalComments: 'eof',
+    sourcemap: false,
+    logLevel: 'info',
+  });
+  console.log('[dsh-plugin-exercise] KaTeX 已产出: lib/katex.mjs');
 } catch (e) {
   const msg = e && e.message ? String(e.message) : String(e);
   const isSandboxSpawnBlock = /(esbuild.*spawn|spawn.*(esbuild|EPERM|EACCES)|could not spawn)/i.test(msg);

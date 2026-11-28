@@ -24,6 +24,7 @@ import { createRoot } from 'react-dom/client';
 import { Workbench } from './workbench.tsx';
 import { injectExerciseStyles, EX_CLASS } from './styles.ts';
 import { installI18n, useT } from './i18n.ts';
+import { loadKatex } from './katex-runtime.ts';
 
 export const name = 'aemeath-exercise-client';
 export const inject = ['slots', 'locale'];
@@ -173,6 +174,8 @@ function Launcher(): JSX.Element {
       title={open ? t('exercise.launcher.titleOpen') : t('exercise.launcher.title')}
       aria-label={t('exercise.launcher.aria')}
       onClick={onClick}
+      // 鼠标移上来就开始取 KaTeX：点开时多半已经就绪（不点就不取，启动时不加载）
+      onPointerEnter={() => void loadKatex()}
     >
       <span className="aem-launcher__dot" aria-hidden="true" style={{ background: '#b18cff' }} />
       <span className="aem-launcher__label">{t('exercise.launcher.label')}</span>

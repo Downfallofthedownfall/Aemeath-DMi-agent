@@ -10,9 +10,8 @@
 // 只有 KaTeX 自己生成的受控标记才 `dangerouslySetInnerHTML`。
 // ============================================================
 
-import { useMemo } from 'react';
-import katex from 'katex';
-import { normalizeMathLive } from '../mathlive-compat.ts';
+import { memo, useMemo } from 'react';
+import { normalizeMathLive, renderKatexCached } from '../mathlive-compat.ts';
 import {
   buildRenderBlocks,
   hasMath,
@@ -46,19 +45,13 @@ function ensureMathCss(): void {
  */
 export function renderTex(tex: string, display: boolean): string {
   const src = normalizeMathLive(tex).tex;
-  try {
-    return katex.renderToString(src, {
-      displayMode: display,
-      throwOnError: true,
-      strict: 'ignore',
-      trust: false,
-    });
-  } catch (e) {
-    const reason = (e as Error).message.replace(/^KaTeX parse error:\s*/i, '').slice(0, 200);
-    const esc = src.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const title = reason.replace(/"/g, '&quot;');
-    return `<code class="ex-math-error" title="${title}">${esc}</code>`;
-  }
+  // 与编辑器的公式检查共用一份缓存（见 mathlive-compat.ts renderKatexCached）
+  const r = renderKatexCached(src, display);
+  if (r.error === null) return r.html;
+  const reason = r.error.replace(/^KaTeX parse error:\s*/i, '').slice(0, 200);
+  const esc = src.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const title = reason.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  return `<code class="ex-math-error" title="${title}">${esc}</code>`;
 }
 
 function MathNode({ tex, display }: { tex: string; display: boolean }): JSX.Element {
@@ -119,8 +112,9 @@ function renderBlock(b: RenderBlock, idx: number): JSX.Element {
  * 渲染一段 markdown + 公式。
  * `compact` 用于题面（行距更紧）；答案区用默认。
  */
-export function MathText({ text, compact = false }: { text: string; compact?: boolean }): JSX.Element {
+// memo：题卡 / 检查面板的父组件经常因无关状态重渲染，文本没变就不必再走一遍
+export const MathText = memo(function MathText({ text, compact = false }: { text: string; compact?: boolean }): JSX.Element {
   if (hasMath(text)) ensureMathCss();
   const blocks = useMemo(() => buildRenderBlocks(text), [text]);
   return <div className={compact ? 'ex-md ex-md-compact' : 'ex-md'}>{blocks.map(renderBlock)}</div>;
-}
+});

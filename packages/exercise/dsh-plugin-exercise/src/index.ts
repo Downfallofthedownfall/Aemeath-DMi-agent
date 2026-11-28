@@ -3619,9 +3619,31 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
      * 就是这个原因（problem.status 变成 undefined）。
      * 派生逻辑只放在 host 一处，前端永远只消费视图。
      */
+    /**
+     * 界面拿到的视图再瘦一圈：检查记录的 `raw`（模型原始输出，每条最多 4000 字）
+     * 界面只在判定为 error 时显示、且只显示前 1200 字（check-panel.tsx）。
+     * 原样带着的话，每次自动保存（900ms 一次）的响应都随检查次数线性变大。
+     * agent 工具直接用 buildSheetView，仍是完整数据。
+     */
+    const RAW_FOR_CLIENT = 1200;
+    const slimCheck = <C extends { verdict: string; raw: string }>(c: C): C => {
+      const keep = c.verdict === 'error' ? c.raw.slice(0, RAW_FOR_CLIENT) : '';
+      return keep === c.raw ? c : { ...c, raw: keep };
+    };
+    const slimForClient = <S extends { problems: Array<{ checks: Array<{ verdict: string; raw: string }>; last_check: { verdict: string; raw: string } | null }> }>(
+      sheet: S,
+    ): S => ({
+      ...sheet,
+      problems: sheet.problems.map((p) => ({
+        ...p,
+        checks: p.checks.map(slimCheck),
+        last_check: p.last_check ? slimCheck(p.last_check) : p.last_check,
+      })),
+    });
+
     const viewOf = (courseId: string, sheetId: string): unknown => {
       const v = buildSheetView(courseId, sheetId);
-      return v.ok ? v.sheet : null;
+      return v.ok ? slimForClient(v.sheet) : null;
     };
 
     const deps: ExerciseHttpDeps = {
@@ -3629,7 +3651,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
       buildCourses: () => buildCourseViews(),
       buildSheetView: (c, s) => {
         const v = buildSheetView(c, s);
-        return v.ok ? { ok: true, sheet: v.sheet } : { ok: false, error: v.error };
+        return v.ok ? { ok: true, sheet: slimForClient(v.sheet) } : { ok: false, error: v.error };
       },
       buildMistakes: () => buildMistakesView(),
       buildDigestPreview: (c) => buildDigestPreview(c),

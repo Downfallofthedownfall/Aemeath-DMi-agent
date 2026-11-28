@@ -12,7 +12,7 @@
 //     —— 人类可读、LLM 可读（转录员要读它）、handoff 友好、跨版本存活
 //   · 渲染用 MathLive 的 `convertLatexToMarkup`
 //     —— **不引入新依赖**（mathlive 已经是本插件的依赖）
-//   · 懒加载：没有 `$` 的笔记**完全不加载** mathlive（823KB）
+//   · 懒加载：没有 `$` 的笔记**完全不加载** mathlive（mathlive.min.mjs 843KB，走 assets 路由，见 MATHLIVE_URL）
 //
 // 为什么不自己拼 HTML 再 innerHTML 整篇：
 //   那会把用户文本当 HTML 解析 → XSS + 格式错乱。
@@ -22,6 +22,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import { t } from './i18n.ts';
 
+/**
+ * MathLive 本体的地址（host 的 assets 路由直接提供包里的 mathlive.min.mjs）。
+ *
+ * ⚠️ 不能写 `import('mathlive')`：client.js 是 cjs 单文件（ModuleLoader 只认单文件 factory），
+ *    esbuild 会把它**原样内联**进 bundle —— 早先就是这样，"懒加载"只推迟了执行，
+ *    1MB 的 MathLive 照样随主 agent 每次启动下载、解析。
+ *    用运行时 URL 的原生 import()，esbuild 不碰它，真正做到不用就不取。
+ */
+const MATHLIVE_URL = '/aemeath/api/lecture/assets/mathlive.min.mjs';
+
 /** 懒加载 MathLive 的静态渲染器（只加载一次）。 */
 let rendererPromise: Promise<{ convertLatexToMarkup: (l: string) => string } | null> | null = null;
 
@@ -29,7 +39,7 @@ async function loadRenderer(): Promise<{ convertLatexToMarkup: (l: string) => st
   if (rendererPromise) return rendererPromise;
   rendererPromise = (async () => {
     try {
-      const mod = (await import('mathlive')) as {
+      const mod = (await import(/* 运行时 URL，esbuild 不打包 */ MATHLIVE_URL)) as {
         convertLatexToMarkup?: (l: string) => string;
       };
       return typeof mod.convertLatexToMarkup === 'function'

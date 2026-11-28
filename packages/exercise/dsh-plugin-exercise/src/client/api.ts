@@ -290,8 +290,8 @@ export async function apiPost<T>(action: string, body: Record<string, unknown> =
   return parse<T>(resp);
 }
 
-/** 读文件为 base64（去掉 data URL 前缀）。 */
-export function fileToBase64(file: File): Promise<string> {
+/** 读文件为 base64（去掉 data URL 前缀；后端自己嗅探格式）。 */
+export function fileToBase64(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error(t('exercise.common.readFileFailed')));

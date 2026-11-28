@@ -12,6 +12,7 @@
 //
 // 路由形状（一条 prefix 覆盖全部）：
 //   GET /aemeath/api/lecture/assets/mathlive-static.css
+//   GET /aemeath/api/lecture/assets/mathlive.min.mjs   （MathLive 本体，前端按需 import()）
 //   GET /aemeath/api/lecture/assets/fonts/<name>.woff2
 //
 //   CSS 里的 `url(fonts/KaTeX_*.woff2)` 是**相对路径**，
@@ -47,6 +48,11 @@ const ALLOWED = new Map<string, { file: string; type: string }>([
   [
     'mathlive-static.css',
     { file: 'mathlive-static.css', type: 'text/css; charset=utf-8' },
+  ],
+  // MathLive 本体：前端按需原生 import()（见 client/math-markup.tsx 的 MATHLIVE_URL），不进 client.js
+  [
+    'mathlive.min.mjs',
+    { file: 'mathlive.min.mjs', type: 'text/javascript; charset=utf-8' },
   ],
 ]);
 

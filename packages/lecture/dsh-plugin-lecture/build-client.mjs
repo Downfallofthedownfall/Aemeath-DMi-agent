@@ -32,6 +32,8 @@ try {
     target: ['es2022'],
     jsx: 'automatic',
     external,
+    // 主 agent 每次启动都加载这个 bundle：压缩后解析更快（体积约减 1/3）
+    minify: true,
     banner: {
       js: `window.__ModuleLoader__.load({ id: ${JSON.stringify(ID)}, factory: (require) => {
 var module = { exports: {} };

@@ -10,6 +10,7 @@
 
 import { useState } from 'react';
 import { apiPost, fileToBase64, type SheetView } from './api.ts';
+import { pdfTooLarge } from './upload.ts';
 import { useT } from './i18n.ts';
 
 export interface ImportDialogProps {
@@ -45,6 +46,11 @@ export function ImportDialog({ open, defaultCourse, onClose, onImported, onToast
     }
     if (!file) {
       setError(t('exercise.import.fileRequired'));
+      return;
+    }
+    const tooLarge = pdfTooLarge(file);
+    if (tooLarge) {
+      setError(t('exercise.upload.pdfTooLarge', tooLarge));
       return;
     }
     setBusy(true);

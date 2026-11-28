@@ -64,6 +64,24 @@ function copyViaTextarea(text: string): boolean {
   }
 }
 
+/**
+ * 符号表是静态数据（中英文标签都在里面，不随界面语言变）：整个页面只取一次。
+ * 面板在右栏是按标签条件挂载的，早先每次切回「符号」都重新请求一遍。失败不缓存，下次再试。
+ */
+let symbolsValue: SymbolGroupView[] | null = null;
+let symbolsRequest: Promise<SymbolGroupView[]> | null = null;
+function fetchSymbols(): Promise<SymbolGroupView[]> {
+  if (symbolsValue) return Promise.resolve(symbolsValue);
+  symbolsRequest ??= apiGet<{ groups: SymbolGroupView[] }>('symbols').then(
+    (r) => (symbolsValue = r.groups ?? []),
+    (e: unknown) => {
+      symbolsRequest = null;
+      throw e;
+    },
+  );
+  return symbolsRequest;
+}
+
 export interface SymbolPanelProps {
   /** 插到聚焦答案框的光标处；返回 false 表示没有活动编辑器（退回复制） */
   onInsert: (text: string, caretOffset: number) => boolean;
@@ -77,7 +95,7 @@ export function SymbolPanel({ onInsert, onToast }: SymbolPanelProps): JSX.Elemen
   const groupLabel = (g: SymbolGroupView): string => (locale === 'en' ? g.labelEn ?? g.label : g.label);
   const symLabel = (s: SymbolView): string => (locale === 'en' ? s.labelEn ?? s.label : s.label);
   const symHint = (s: SymbolView): string => (locale === 'en' ? s.hintEn ?? s.hint ?? '' : s.hint ?? '');
-  const [groups, setGroups] = useState<SymbolGroupView[] | null>(null);
+  const [groups, setGroups] = useState<SymbolGroupView[] | null>(symbolsValue);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [copied, setCopied] = useState('');
@@ -95,10 +113,9 @@ export function SymbolPanel({ onInsert, onToast }: SymbolPanelProps): JSX.Elemen
 
   useEffect(() => {
     let alive = true;
-    apiGet<{ groups: SymbolGroupView[] }>('symbols')
-      .then((r) => {
+    fetchSymbols()
+      .then((list) => {
         if (!alive) return;
-        const list = r.groups ?? [];
         setGroups(list);
         // 没记住上次的组 → 默认展开第一组
         setOpenGroups((prev) => (prev.size ? prev : new Set([list[0]?.id ?? ''])));

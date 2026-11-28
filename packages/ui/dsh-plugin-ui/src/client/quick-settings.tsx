@@ -41,7 +41,8 @@ function MemoryStatsLine(): JSX.Element {
   const [stats, setStats] = useState<{ active?: number; dormant?: number } | null>(null);
   useEffect(() => {
     let alive = true;
-    fetch('/aemeath/api/memory', { signal: AbortSignal.timeout(6000) })
+    // ?action=stats 只回计数（早先取整份记忆总览，~70KB，只为显示两个数字）
+    fetch('/aemeath/api/memory?action=stats', { signal: AbortSignal.timeout(6000) })
       .then((r) => r.json() as Promise<{ stats?: { active?: number; dormant?: number } }>)
       .then((d) => {
         if (alive) setStats(d.stats ?? null);

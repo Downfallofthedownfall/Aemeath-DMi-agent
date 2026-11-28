@@ -750,6 +750,11 @@ export function apply(ctx: Context, config: UiConfig = {}): void {
           json(res, 200, buildTimelineView(face, entity, attribute));
           return;
         }
+        // 只要计数（快速设置面板的"记忆 N 条"）：不必为两个数字序列化整份总览（~70KB）
+        if (action === 'stats') {
+          json(res, 200, { ok: true, stats: memory.stats() });
+          return;
+        }
         if (action === 'insights') {
           json(res, 200, { ok: true, insights: memory.currentInsights?.() ?? null });
           return;

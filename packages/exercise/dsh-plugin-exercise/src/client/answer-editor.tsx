@@ -22,7 +22,7 @@
 // （计算器，不解题：见 src/compute.ts）。填入走和打字一样的保存路径；「撤销填入」恢复填之前的答案。
 // ============================================================
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { ProblemView } from './api.ts';
 import { MathText } from './math.tsx';
 import { useT, useLocale } from './i18n.ts';
@@ -123,10 +123,15 @@ export function AnswerEditor({
   const [computed, setComputed] = useState<ComputeOutcome | null>(null);
   /** 撤销填入：只有答案还是"刚填完"的样子才能整体恢复 */
   const [undoFill, setUndoFill] = useState<{ before: string; after: string } | null>(null);
-  const hasComputeTarget = useMemo(() => !!onCompute && findComputeTargets(draft).length > 0, [draft, onCompute]);
+  /**
+   * 预览和公式提示用"延后"的草稿：打字优先，渲染在空闲时跟上（React 18 useDeferredValue）。
+   * KaTeX 结果另有缓存（mathlive-compat.ts），每次按键只有正在改的那个公式会真的解析。
+   */
+  const shownDraft = useDeferredValue(draft);
+  const hasComputeTarget = useMemo(() => !!onCompute && findComputeTargets(shownDraft).length > 0, [shownDraft, onCompute]);
   // 公式内容层面的提示（渲染期兼容 + 未知命令）
-  const mathReplacements = useMemo(() => collectMathLiveReplacements(draft, locale === 'en' ? 'en' : 'zh'), [draft, locale]);
-  const mathIssues = useMemo(() => collectMathIssuesInText(draft, locale === 'en' ? 'en' : 'zh'), [draft, locale]);
+  const mathReplacements = useMemo(() => collectMathLiveReplacements(shownDraft, locale === 'en' ? 'en' : 'zh'), [shownDraft, locale]);
+  const mathIssues = useMemo(() => collectMathIssuesInText(shownDraft, locale === 'en' ? 'en' : 'zh'), [shownDraft, locale]);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
   const timer = useRef<number | null>(null);
@@ -371,7 +376,7 @@ export function AnswerEditor({
           spellCheck={false}
         />
         <div className="lec-preview-pane" ref={previewRef}>
-          {draft.trim() ? <MathText text={draft} /> : null}
+          {shownDraft.trim() ? <MathText text={shownDraft} /> : null}
           {(problem.images ?? []).filter((i) => i.role !== 'problem').length > 0 && (
             <div className="lec-figure-strip">
               {(problem.images ?? []).filter((i) => i.role !== 'problem').map((img) => (
@@ -421,7 +426,7 @@ export function AnswerEditor({
         </div>
       ) : null}
 
-      {draft.trim() && !hasMath(draft) && /\\[A-Za-z]+/.test(draft) && (
+      {shownDraft.trim() && !hasMath(shownDraft) && /\\[A-Za-z]+/.test(shownDraft) && (
         <div className="lec-hint" style={{ marginTop: 6 }}>
           {t('exercise.answer.rawCmd.lead')} <code>{t('exercise.answer.rawCmd.code')}</code> {t('exercise.answer.rawCmd.mid')}{' '}
           <code>$…$</code> {t('exercise.answer.rawCmd.tail')}

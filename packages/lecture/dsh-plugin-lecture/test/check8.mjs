@@ -1017,7 +1017,14 @@ t('行内公式用 $...$ 语法', () => {
 
 t('公式渲染走 MathLive，且**不引入新依赖**', () => {
   assert.match(markupSrc, /convertLatexToMarkup/, '应用 MathLive 的静态渲染');
-  assert.match(markupSrc, /await import\('mathlive'\)/, '应动态 import（懒加载）');
+  // 2026-11-28：`import('mathlive')` 在 cjs 单文件 bundle 里会被 esbuild 原样内联（只推迟执行，
+  // 1MB 照样随每次启动下载）—— 改成运行时 URL 的原生 import()，host 的 assets 路由提供本体。
+  assert.match(markupSrc, /await import\([^)]*MATHLIVE_URL\)/, '应按运行时 URL 动态 import（真懒加载）');
+  assert.match(markupSrc, /MATHLIVE_URL = '\/aemeath\/api\/lecture\/assets\/mathlive\.min\.mjs'/, 'URL 要落在 assets 路由上');
+  assert.doesNotMatch(stripComments(markupSrc), /import\('mathlive'\)/, '不能再按包名 import（会被打进 bundle）');
+  const assets = readFileSync(join(root, 'src/assets.ts'), 'utf-8');
+  assert.match(assets, /'mathlive\.min\.mjs',\s*\{ file: 'mathlive\.min\.mjs', type: 'text\/javascript/, 'assets 路由要提供 mathlive.min.mjs（JS MIME）');
+  assert.ok(!bundle.includes('MathfieldElement'), 'client.js 里不应再有 MathLive 本体');
 });
 
 t('必须注入 MathLive 的样式表（否则字形缺失，\\neq 渲染成豆腐块）', () => {

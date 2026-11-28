@@ -53,8 +53,12 @@ export function MistakesPanel({
   const saveLesson = async (m: MistakeView): Promise<void> => {
     const text = drafts[m.id] ?? m.lesson;
     if (text === m.lesson) return;
-    await onPatch(m.id, { lesson: text });
-    onToast(t('exercise.mistakes.lessonSaved'));
+    try {
+      await onPatch(m.id, { lesson: text });
+      onToast(t('exercise.mistakes.lessonSaved'));
+    } catch (e) {
+      onToast(t('exercise.common.saveFailed', { error: (e as Error).message }));
+    }
   };
 
   return (
@@ -132,8 +136,9 @@ export function MistakesPanel({
               type="button"
               className="lec-btn lec-btn-ghost"
               onClick={() =>
-                void onPatch(m.id, { mastered: !m.mastered }).then(() =>
-                  onToast(m.mastered ? t('exercise.mistakes.unmasteredToast') : t('exercise.mistakes.masteredToast')),
+                void onPatch(m.id, { mastered: !m.mastered }).then(
+                  () => onToast(m.mastered ? t('exercise.mistakes.unmasteredToast') : t('exercise.mistakes.masteredToast')),
+                  (e: unknown) => onToast(t('exercise.common.saveFailed', { error: (e as Error).message })),
                 )
               }
             >
@@ -145,7 +150,10 @@ export function MistakesPanel({
               className="lec-del"
               title={t('exercise.mistakes.deleteTitle')}
               onClick={() => {
-                if (window.confirm(t('exercise.mistakes.deleteConfirm'))) void onDelete(m.id);
+                if (!window.confirm(t('exercise.mistakes.deleteConfirm'))) return;
+                void onDelete(m.id).catch((e: unknown) =>
+                  onToast(t('exercise.common.deleteFailed', { error: (e as Error).message })),
+                );
               }}
             >
               ✕

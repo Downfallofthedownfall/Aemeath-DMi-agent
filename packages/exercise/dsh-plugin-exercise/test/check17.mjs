@@ -39,8 +39,27 @@ t('切换题集：课程和题集一起换，题卡按题集区分（否则自�
   const select = wb.slice(wb.indexOf('const selectSheet'), wb.indexOf('const refreshAfterWrite'));
   assert.ok(select.indexOf('await apiGet') < select.indexOf('setCourseId(cid)'), '要先取到题集再切课程');
   assert.ok(wb.includes('key={`${courseId}/${sheet.id}/${p.id}`}'), '题卡 key 要带课程和题集');
-  assert.ok(wb.includes('viewRef.current.sheetId !== sheet.id'), '晚到的保存响应不能把界面切回去');
+  // 晚到的写响应不能把界面切回去：所有写操作都经 applySheet，它先比对 viewRef（正在看的课程 + 题集）
+  const apply = wb.slice(wb.indexOf('const applySheet'), wb.indexOf('const reloadSheet'));
+  assert.match(apply, /view\.courseId !== cid \|\| view\.sheetId !== next\.id\) return false/, '晚到的保存响应不能把界面切回去');
+  assert.ok(select.includes('viewRef.current = { courseId: cid, sheetId: r.sheet.id }'), '切换时同步更新 viewRef');
+  // 2026-11-28 真 bug：检查 / 答辩 / 上传附图等要等十几秒的写操作早先直接 setSheet，
+  // 期间切到别的课，结果回来界面跳回旧题集、courseId 却是新课。
+  // （selectSheet 自己切题集，是唯一可以直接 setSheet 的地方）
+  const direct = wb.replace(select, '').split('\n').filter((l) => /\bsetSheet\(r\.sheet\)/.test(l));
+  assert.deepEqual(direct, [], '写操作的响应不能直接 setSheet（要走 applySheet）');
+  for (const fn of ['const checkProblem', 'const rebut', 'const attachImage', 'const saveProblem']) {
+    const body = wb.slice(wb.indexOf(fn), wb.indexOf('\n  };\n', wb.indexOf(fn)));
+    assert.match(body, /applySheet\(cid, r\.sheet\)/, `${fn} 要走 applySheet`);
+  }
   assert.equal(wb.split('setCourseId(cid)').length - 1, 1, '其他入口都要走 selectSheet');
+});
+
+t('题卡 memo：没变的题沿用旧对象，题卡回调身份稳定，课程/题集在题卡上绑定', () => {
+  const wb = read(join(client, 'workbench.tsx'));
+  assert.match(wb, /const ProblemCardItem = memo\(/);
+  assert.match(wb, /shareUnchanged\(prev, next\)/, '新题集里没变的题要沿用旧对象（否则 memo 无效）');
+  assert.match(wb, /actions\.save\(courseId, sheetId, pid, patch\)/, '保存要带题卡渲染时的课程和题集（切走后补存写回原处）');
 });
 
 t('前端不用 window.prompt（Electron 不支持，调用即抛错）', () => {

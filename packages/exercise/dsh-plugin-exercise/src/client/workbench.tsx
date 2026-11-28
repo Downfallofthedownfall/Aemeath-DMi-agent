@@ -14,7 +14,7 @@
 // 这样解答框永远在视野里（真机反馈过"内容太长翻不下去"）。
 // ============================================================
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   API_BASE,
   ApiError,
@@ -42,7 +42,9 @@ import type { ComputeResultView } from './compute-panel.tsx';
 import { insertIntoActiveEditor } from './answer-editor.tsx';
 import { MathText } from './math.tsx';
 import { EX_CLASS } from './styles.ts';
-import { t as translate, useT } from './i18n.ts';
+import { useT } from './i18n.ts';
+import { prepareImageUpload } from './upload.ts';
+import { loadKatex } from './katex-runtime.ts';
 import { verdictLabel } from './check-panel.tsx';
 
 type Tab = 'symbols' | 'mistakes' | 'lessons' | 'progress';
@@ -78,18 +80,140 @@ function problemBlocks(sheet: SheetView): ProblemBlock[] {
   return out;
 }
 
-/** File → base64（不带 data: 前缀；后端自己嗅探格式）。 */
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error(translate('exercise.common.readFileFailed')));
-    reader.onload = () => {
-      const s = String(reader.result ?? '');
-      resolve(s.includes(',') ? s.slice(s.indexOf(',') + 1) : s);
-    };
-    reader.readAsDataURL(file);
-  });
+/** JSON 序列化缓存：同一个题对象只序列化一次（旧题对象会被反复拿来比较）。 */
+const jsonCache = new WeakMap<object, string>();
+function jsonOf(o: object): string {
+  let s = jsonCache.get(o);
+  if (s === undefined) {
+    s = JSON.stringify(o);
+    jsonCache.set(o, s);
+  }
+  return s;
 }
+
+/**
+ * 新题集里**内容没变**的题 / 大题沿用旧对象。
+ * host 每次写操作都回整套题（全是新对象），不这样做的话自动保存一次，所有题卡都要重渲染；
+ * 沿用之后只有真变了的那张题卡会重渲染（题卡是 memo 的，见 ProblemCardItem）。
+ */
+function shareUnchanged(prev: SheetView, next: SheetView): SheetView {
+  const reuse = <T extends { id: string }>(old: readonly T[] | undefined, fresh: T[]): T[] => {
+    const byId = new Map((old ?? []).map((x) => [x.id, x]));
+    return fresh.map((x) => {
+      const o = byId.get(x.id);
+      return o && jsonOf(o) === jsonOf(x) ? o : x;
+    });
+  };
+  return {
+    ...next,
+    problems: reuse(prev.problems, next.problems),
+    groups: next.groups ? reuse(prev.groups, next.groups) : next.groups,
+  };
+}
+
+function attachmentUrl(cid: string, sid: string, name: string): string {
+  return `${API_BASE}?action=attachment&course=${encodeURIComponent(cid)}&sheet=${encodeURIComponent(sid)}&name=${encodeURIComponent(name)}`;
+}
+
+/**
+ * 回调对象身份永远不变、调用时转发到**最新一次渲染**的实现。
+ * 题卡是 memo 的，回调要稳定才不会每次渲染都重画；而实现本身要读最新的 state。
+ * （键在首次渲染时定死，之后不能增减。）
+ */
+function useStableActions<T extends Record<string, (...args: never[]) => unknown>>(impl: T): T {
+  const ref = useRef(impl);
+  ref.current = impl;
+  return useMemo(() => {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(ref.current)) {
+      out[key] = (...args: unknown[]) => (ref.current[key] as unknown as (...a: unknown[]) => unknown)(...args);
+    }
+    return out as T;
+  }, []);
+}
+
+/** 题卡要用到的写操作：课程 / 题集 / 题号都**显式传入**（题卡渲染时绑定，切走后晚到的保存也写回原处）。 */
+type CardActions = {
+  save: (cid: string, sid: string, pid: string, patch: Record<string, unknown>) => Promise<void>;
+  check: (cid: string, sid: string, pid: string) => Promise<void>;
+  ask: (cid: string, sid: string, pid: string, question: string, history: AskTurnView[]) => Promise<AskResult>;
+  compute: (cid: string, sid: string, pid: string, draft: string) => Promise<ComputeResultView>;
+  approach: (cid: string, sid: string, pid: string) => Promise<ApproachResult & { ok: boolean; error?: string }>;
+  attach: (cid: string, sid: string, pid: string, file: File) => Promise<void>;
+  deleteImage: (cid: string, sid: string, pid: string, imageId: string) => Promise<void>;
+  rebut: (cid: string, sid: string, pid: string, text: string) => Promise<void>;
+  collectMistake: (cid: string, sid: string, pid: string) => Promise<void>;
+  splitParts: (cid: string, sid: string, pid: string) => Promise<boolean>;
+  remove: (cid: string, sid: string, pid: string) => Promise<void>;
+  toast: (msg: string) => void;
+}
+
+interface ProblemCardItemProps {
+  courseId: string;
+  sheetId: string;
+  problem: ProblemView;
+  busy: boolean;
+  pageImageUrl?: string;
+  actions: CardActions;
+}
+
+/**
+ * 一张题卡（memo）：props 只有字符串 / 布尔 / 沿用的题对象 / 稳定的 actions，
+ * 别的题保存、检查时这张不重渲染。
+ *
+ * ⚠️ 课程和题集 id 必须在**这里**绑定，不能让 actions 去读"当前"的题集：
+ *   切到别的题集时，答案框卸载前会把没存的内容补存一次 —— 那次保存要写回**原来**的题集。
+ */
+const ProblemCardItem = memo(function ProblemCardItem({
+  courseId,
+  sheetId,
+  problem,
+  busy,
+  pageImageUrl,
+  actions,
+}: ProblemCardItemProps): JSX.Element {
+  const pid = problem.id;
+  const isPart = !!problem.group;
+  const cb = useMemo(
+    () => ({
+      onSave: (patch: Record<string, unknown>) => actions.save(courseId, sheetId, pid, patch),
+      onCheck: () => void actions.check(courseId, sheetId, pid),
+      onAsk: (question: string, history: AskTurnView[]) => actions.ask(courseId, sheetId, pid, question, history),
+      onCompute: (draft: string) => actions.compute(courseId, sheetId, pid, draft),
+      onApproach: () => actions.approach(courseId, sheetId, pid),
+      imageUrl: (name: string) => attachmentUrl(courseId, sheetId, name),
+      onAttachImage: (file: File) => actions.attach(courseId, sheetId, pid, file),
+      onDeleteImage: (imageId: string) => void actions.deleteImage(courseId, sheetId, pid, imageId),
+      onRebuttal: (text: string) => actions.rebut(courseId, sheetId, pid, text),
+      onCollectMistake: () => void actions.collectMistake(courseId, sheetId, pid),
+      onSplitParts: () => void actions.splitParts(courseId, sheetId, pid),
+      onDelete: () => void actions.remove(courseId, sheetId, pid),
+    }),
+    [actions, courseId, sheetId, pid],
+  );
+  return (
+    <ProblemCard
+      problem={problem}
+      pageImageUrl={pageImageUrl}
+      busy={busy}
+      mistakeCount={problem.mistakes.length}
+      isPart={isPart}
+      onSave={cb.onSave}
+      onCheck={cb.onCheck}
+      onSplitParts={isPart ? undefined : cb.onSplitParts}
+      onAsk={cb.onAsk}
+      onCompute={cb.onCompute}
+      onApproach={cb.onApproach}
+      imageUrl={cb.imageUrl}
+      onAttachImage={cb.onAttachImage}
+      onDeleteImage={cb.onDeleteImage}
+      onRebuttal={cb.onRebuttal}
+      onCollectMistake={cb.onCollectMistake}
+      onDelete={cb.onDelete}
+      onToast={actions.toast}
+    />
+  );
+});
 
 /**
  * 打开一个文档地址；带 download=1 的直接下载。返回 false = 弹窗被拦截。
@@ -187,10 +311,28 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
     setMistakes(r.mistakes);
   }, []);
 
-  const loadSheet = useCallback(async (cid: string, sid: string) => {
-    const r = await apiGet<{ sheet: SheetView }>('sheet', { course: cid, sheet: sid });
-    setSheet(r.sheet);
+  /**
+   * 写操作 / 刷新的响应只在用户**还停在发请求时那套题**上时才落到界面。
+   *
+   * 早先只有自动保存和"检查小题"做了这一步。检查要等十几秒：期间切到别的课，
+   * 结果回来界面跳回旧题集、courseId 却还是新课 —— 接着打字，答案就按"新课 + 旧题集"保存，
+   * 两门课都有 ub01 时写进了别的课。所有改 sheet 的地方都必须走这里。
+   */
+  const applySheet = useCallback((cid: string, next: SheetView): boolean => {
+    const view = viewRef.current;
+    if (view.courseId !== cid || view.sheetId !== next.id) return false;
+    setSheet((prev) => (prev && prev.id === next.id ? shareUnchanged(prev, next) : next));
+    return true;
   }, []);
+
+  /** 重新取**当前**这套题（写操作之后刷新用）；用户已经切走就不动界面。 */
+  const reloadSheet = useCallback(
+    async (cid: string, sid: string): Promise<void> => {
+      const r = await apiGet<{ sheet: SheetView }>('sheet', { course: cid, sheet: sid });
+      applySheet(cid, r.sheet);
+    },
+    [applySheet],
+  );
 
   const loadDigest = useCallback(async (cid: string) => {
     const seq = ++digestSeq.current;
@@ -202,79 +344,92 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
     if (seq === digestSeq.current) setDigest({ digest: r.digest, stats: r.stats });
   }, []);
 
-  useEffect(() => {
-    void (async () => {
-      try {
-        const list = await loadCourses();
-        await loadMistakes();
-        const first = list[0];
-        if (first) {
-          setCourseId(first.course_id);
-          const pick = first.sheets.find((s) => !s.submitted) ?? first.sheets[first.sheets.length - 1] ?? null;
-          if (pick) await loadSheet(first.course_id, pick.id);
-          await loadDigest(first.course_id);
-        }
-      } catch (e) {
-        setError((e as Error).message);
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, [loadCourses, loadMistakes, loadSheet, loadDigest]);
-
-  const current = useMemo(() => courses.find((c) => c.course_id === courseId) ?? null, [courses, courseId]);
-
-  /** 选套题（跨课程也能选：左栏列出全部课程，和 lecture 一样）。 */
-  const selectSheet = async (cid: string, sid: string): Promise<void> => {
-    // 取到新题集后再一起切换。早先先换课程再等请求，这段时间答案框的自动保存会带着
-    // "新课程 + 旧题集"发出去；两门课都有 ub01 时，答案就写进了别的课。
+  /**
+   * 选套题（跨课程也能选：左栏列出全部课程，和 lecture 一样）。
+   *
+   * 取到新题集后再一起切换。早先先换课程再等请求，这段时间答案框的自动保存会带着
+   * "新课程 + 旧题集"发出去；两门课都有 ub01 时，答案就写进了别的课。
+   * 进度摘要在题集切过去之后再取，但不等它（只影响「进度」页，不该拖住题集显示和首屏）。
+   */
+  const selectSheet = useCallback(async (cid: string, sid: string): Promise<void> => {
     const seq = ++selectSeq.current;
     const r = await apiGet<{ sheet: SheetView }>('sheet', { course: cid, sheet: sid });
     if (seq !== selectSeq.current) return;
+    // 同步改 viewRef：在下一次渲染之前回来的写响应也要按新题集判断
+    viewRef.current = { courseId: cid, sheetId: r.sheet.id };
     setCourseId(cid);
     setSheet(r.sheet);
     setPrintUrl('');
     setSubmissionUrl('');
     scrollRef.current?.scrollTo({ top: 0 });
-    // 进度页跟着当前课走（早先只在启动时读一次，切课后还显示第一门课）
-    await loadDigest(cid).catch(() => undefined);
-  };
+    // 进度页跟着当前课走（早先只在启动时读一次，切课后还显示第一门课）；loadDigest 自带序号，晚到的不会覆盖
+    void loadDigest(cid).catch(() => undefined);
+  }, [loadDigest]);
+
+  /** 点击触发的切换：失败给个提示（早先没有 catch，失败了界面毫无反应）。 */
+  const openSheet = (cid: string, sid: string): Promise<boolean> =>
+    selectSheet(cid, sid).then(
+      () => true,
+      (e: unknown) => {
+        showToast(t('exercise.wb.toast.loadFailed', { error: (e as Error).message }));
+        return false;
+      },
+    );
+
+  useEffect(() => {
+    void (async () => {
+      // KaTeX 不在 client.js 里（见 katex-runtime.ts）：和首屏数据并行加载，就绪前一直显示"加载中"
+      const katexP = loadKatex();
+      try {
+        const [list] = await Promise.all([loadCourses(), loadMistakes()]);
+        const first = list[0];
+        if (first) {
+          const pick = first.sheets.find((s) => !s.submitted) ?? first.sheets[first.sheets.length - 1] ?? null;
+          if (pick) {
+            await selectSheet(first.course_id, pick.id);
+          } else {
+            setCourseId(first.course_id);
+            await loadDigest(first.course_id);
+          }
+        }
+      } catch (e) {
+        setError((e as Error).message);
+      } finally {
+        await katexP;
+        setLoading(false);
+      }
+    })();
+  }, [loadCourses, loadMistakes, selectSheet, loadDigest]);
+
+  const current = useMemo(() => courses.find((c) => c.course_id === courseId) ?? null, [courses, courseId]);
 
   const refreshAfterWrite = async (): Promise<void> => {
     if (!courseId) return;
-    await loadCourses();
-    if (sheet) await loadSheet(courseId, sheet.id);
-    await loadMistakes();
+    await Promise.all([loadCourses(), sheet ? reloadSheet(courseId, sheet.id) : undefined, loadMistakes()]);
   };
 
   // ---------- 写操作 ----------
 
-  const saveProblem = useCallback(
-    async (problemId: string, patch: Record<string, unknown>): Promise<void> => {
-      if (!courseId || !sheet) return;
-      const r = await apiPost<{ sheet: SheetView; stale?: number }>('update_problem', {
-        course_id: courseId,
-        sheet_id: sheet.id,
-        problem_id: problemId,
-        patch,
-      });
-      if (viewRef.current.courseId !== courseId || viewRef.current.sheetId !== sheet.id) return;
-      setSheet(r.sheet);
-      if (r.stale) showToast(t('exercise.wb.toast.answerUpdated', { n: r.stale }));
-    },
-    [courseId, sheet, showToast],
-  );
+  const saveProblem = async (cid: string, sid: string, problemId: string, patch: Record<string, unknown>): Promise<void> => {
+    const r = await apiPost<{ sheet: SheetView; stale?: number }>('update_problem', {
+      course_id: cid,
+      sheet_id: sid,
+      problem_id: problemId,
+      patch,
+    });
+    if (!applySheet(cid, r.sheet)) return;
+    if (r.stale) showToast(t('exercise.wb.toast.answerUpdated', { n: r.stale }));
+  };
 
-  const checkProblem = async (problemId: string): Promise<void> => {
-    if (!courseId || !sheet) return;
+  const checkProblem = async (cid: string, sid: string, problemId: string): Promise<void> => {
     setBusyFor(problemId, true);
     try {
       const r = await apiPost<{ sheet: SheetView; check: { verdict: string } }>('check', {
-        course_id: courseId,
-        sheet_id: sheet.id,
+        course_id: cid,
+        sheet_id: sid,
         problem_id: problemId,
       });
-      setSheet(r.sheet);
+      applySheet(cid, r.sheet);
       await loadMistakes();
       showToast(t('exercise.wb.toast.checked', { verdict: verdictLabel(t, r.check.verdict) }));
     } catch (e) {
@@ -290,6 +445,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
    */
   const checkGroupParts = async (groupId: string): Promise<void> => {
     if (!courseId || !sheet) return;
+    const cid = courseId;
     const sid = sheet.id;
     const todo = partsToCheck(sheet.problems.filter((p) => p.group === groupId));
     if (!todo.length) {
@@ -304,12 +460,12 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
       for (let p = queue.shift(); p; p = queue.shift()) {
         try {
           const r = await apiPost<{ sheet: SheetView; check: { verdict: string } }>('check', {
-            course_id: courseId,
+            course_id: cid,
             sheet_id: sid,
             problem_id: p.id,
           });
           verdicts.push(r.check.verdict);
-          if (viewRef.current.courseId === courseId && viewRef.current.sheetId === sid) setSheet(r.sheet);
+          applySheet(cid, r.sheet);
         } catch {
           failed++;
         } finally {
@@ -330,11 +486,10 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
     );
   };
 
-  const splitParts = async (problemId: string, quiet = false): Promise<boolean> => {
-    if (!courseId || !sheet) return false;
+  const splitParts = async (cid: string, sid: string, problemId: string, quiet = false): Promise<boolean> => {
     try {
-      const r = await apiPost<{ sheet: SheetView }>('split_parts', { course_id: courseId, sheet_id: sheet.id, problem_id: problemId });
-      setSheet(r.sheet);
+      const r = await apiPost<{ sheet: SheetView }>('split_parts', { course_id: cid, sheet_id: sid, problem_id: problemId });
+      applySheet(cid, r.sheet);
       if (!quiet) showToast(t('exercise.group.split'));
       return true;
     } catch (e) {
@@ -345,11 +500,13 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
 
   /** 整套题里能拆的都拆（每道独立题各试一次；拆不开的不动）。 */
   const splitAllParts = async (): Promise<void> => {
-    if (!sheet) return;
+    if (!courseId || !sheet) return;
+    const cid = courseId;
+    const sid = sheet.id;
     setBusy(true);
     let n = 0;
     try {
-      for (const p of sheet.problems.filter((x) => !x.group)) if (await splitParts(p.id, true)) n++;
+      for (const p of sheet.problems.filter((x) => !x.group)) if (await splitParts(cid, sid, p.id, true)) n++;
     } finally {
       setBusy(false);
     }
@@ -360,7 +517,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
     if (!courseId || !sheet) return;
     try {
       const r = await apiPost<{ sheet: SheetView }>('merge_parts', { course_id: courseId, sheet_id: sheet.id, group_id: groupId });
-      setSheet(r.sheet);
+      applySheet(courseId, r.sheet);
     } catch (e) {
       showToast((e as Error).message);
     }
@@ -369,13 +526,12 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
   const saveGroup = async (groupId: string, patch: { text?: string; title?: string }): Promise<void> => {
     if (!courseId || !sheet) return;
     const r = await apiPost<{ sheet: SheetView }>('update_group', { course_id: courseId, sheet_id: sheet.id, group_id: groupId, patch });
-    setSheet(r.sheet);
+    applySheet(courseId, r.sheet);
   };
 
-  const collectMistake = async (problemId: string): Promise<void> => {
-    if (!courseId || !sheet) return;
+  const collectMistake = async (cid: string, sid: string, problemId: string): Promise<void> => {
     try {
-      await apiPost('collect_mistake', { course_id: courseId, sheet_id: sheet.id, problem_id: problemId });
+      await apiPost('collect_mistake', { course_id: cid, sheet_id: sid, problem_id: problemId });
       await refreshAfterWrite();
       showToast(t('exercise.wb.toast.collected'));
     } catch (e) {
@@ -387,25 +543,102 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
     if (!courseId || !sheet) return;
     try {
       const r = await apiPost<{ sheet: SheetView }>('add_problem', { course_id: courseId, sheet_id: sheet.id });
-      setSheet(r.sheet);
+      applySheet(courseId, r.sheet);
     } catch (e) {
       showToast(t('exercise.wb.toast.addFailed', { error: (e as Error).message }));
     }
   };
 
-  const deleteProblem = async (problemId: string): Promise<void> => {
-    if (!courseId || !sheet) return;
+  const deleteProblem = async (cid: string, sid: string, problemId: string): Promise<void> => {
     try {
       const r = await apiPost<{ sheet: SheetView }>('delete_problem', {
-        course_id: courseId,
-        sheet_id: sheet.id,
+        course_id: cid,
+        sheet_id: sid,
         problem_id: problemId,
       });
-      setSheet(r.sheet);
+      applySheet(cid, r.sheet);
     } catch (e) {
       showToast(t('exercise.common.deleteFailed', { error: (e as Error).message }));
     }
   };
+
+  const attachImage = async (cid: string, sid: string, problemId: string, file: File): Promise<void> => {
+    setBusyFor(problemId, true);
+    try {
+      const base64 = await prepareImageUpload(file);
+      const r = await apiPost<{ sheet: SheetView }>('add_attachment', {
+        course_id: cid,
+        sheet_id: sid,
+        problem_id: problemId,
+        base64,
+        caption: file.name.replace(/\.[a-z0-9]+$/i, ''),
+      });
+      applySheet(cid, r.sheet);
+      showToast(t('exercise.wb.toast.imageAttached', { name: file.name }));
+    } catch (e) {
+      showToast(t('exercise.wb.toast.uploadFailed', { error: (e as Error).message }));
+    } finally {
+      setBusyFor(problemId, false);
+    }
+  };
+
+  const deleteImage = async (cid: string, sid: string, problemId: string, imageId: string): Promise<void> => {
+    try {
+      const r = await apiPost<{ sheet: SheetView }>('delete_attachment', {
+        course_id: cid,
+        sheet_id: sid,
+        problem_id: problemId,
+        image_id: imageId,
+      });
+      applySheet(cid, r.sheet);
+    } catch (e) {
+      showToast(t('exercise.common.deleteFailed', { error: (e as Error).message }));
+    }
+  };
+
+  const rebut = async (cid: string, sid: string, problemId: string, text: string): Promise<void> => {
+    setBusyFor(problemId, true);
+    try {
+      const r = await apiPost<{ sheet: SheetView }>('rebut', {
+        course_id: cid,
+        sheet_id: sid,
+        problem_id: problemId,
+        text,
+      });
+      applySheet(cid, r.sheet);
+      const last = r.sheet.problems.find((x) => x.id === problemId)?.rebuttals.at(-1);
+      showToast(
+        last?.outcome === 'conceded'
+          ? t('exercise.wb.toast.rebuttalConceded')
+          : last?.outcome === 'upheld'
+            ? t('exercise.wb.toast.rebuttalUpheld')
+            : t('exercise.wb.toast.rebuttalPartial'),
+      );
+    } catch (e) {
+      showToast(t('exercise.wb.toast.rebuttalFailed', { error: (e as Error).message }));
+    } finally {
+      setBusyFor(problemId, false);
+    }
+  };
+
+  /** 题卡的回调（稳定身份，见 useStableActions / ProblemCardItem）。 */
+  const cardActions = useStableActions<CardActions>({
+    save: saveProblem,
+    check: checkProblem,
+    ask: (cid, sid, pid, question, history) =>
+      apiPost<AskResult>('ask', { course_id: cid, sheet_id: sid, problem_id: pid, question, history }),
+    compute: (cid, sid, pid, draft) =>
+      apiPost<ComputeResultView>('compute', { course_id: cid, sheet_id: sid, problem_id: pid, draft }),
+    approach: (cid, sid, pid) =>
+      apiPost<ApproachResult & { ok: boolean; error?: string }>('approach', { course_id: cid, sheet_id: sid, problem_id: pid }),
+    attach: attachImage,
+    deleteImage,
+    rebut,
+    collectMistake,
+    splitParts: (cid, sid, pid) => splitParts(cid, sid, pid),
+    remove: deleteProblem,
+    toast: showToast,
+  });
 
   const newSheet = async (): Promise<void> => {
     if (!courseId) {
@@ -427,7 +660,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
       const r = await apiPost<{ sheet: SheetView }>('create', { course_id: courseId, title: newSheetTitle.trim(), due: newSheetDue.trim() });
       setNewSheetOpen(false);
       await loadCourses();
-      await loadSheet(courseId, r.sheet.id);
+      await selectSheet(courseId, r.sheet.id);
       showToast(t('exercise.wb.toast.sheetCreated', { number: r.sheet.number }));
     } catch (e) {
       showToast(t('exercise.wb.toast.createFailed', { error: (e as Error).message }));
@@ -443,9 +676,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
     try {
       await apiPost('delete', { scope: 'sheet', course_id: cid, sheet_id: m.id });
       if (cid === courseId && sheet?.id === m.id) setSheet(null);
-      await loadCourses();
-      await loadMistakes();
-      await loadDigest(courseId);
+      await Promise.all([loadCourses(), loadMistakes(), loadDigest(courseId)]);
     } catch (e) {
       showToast(t('exercise.common.deleteFailed', { error: (e as Error).message }));
     }
@@ -460,8 +691,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
         setSheet(null);
         setDigest(null);
       }
-      await loadCourses();
-      await loadMistakes();
+      await Promise.all([loadCourses(), loadMistakes()]);
     } catch (e) {
       showToast(t('exercise.common.deleteFailed', { error: (e as Error).message }));
     }
@@ -479,7 +709,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
         sheet_id: sheet.id,
         use_llm: useLlm,
       });
-      setSheet(r.sheet);
+      applySheet(courseId, r.sheet);
       showToast(
         t('exercise.wb.toast.resplit', {
           n: r.sheet.problems.length,
@@ -564,8 +794,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
       const r = await apiPost<{ written: number; skipped: number; failed: number; removed?: number }>('sync_worldbook', {
         course_id: courseId || undefined,
       });
-      await loadMistakes();
-      if (sheet) await loadSheet(courseId, sheet.id);
+      await Promise.all([loadMistakes(), sheet ? reloadSheet(courseId, sheet.id) : undefined]);
       showToast(
         t('exercise.wb.toast.worldbook', {
           written: r.written,
@@ -628,8 +857,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
       const r = await apiPost<{ memories?: number; worldbook?: number; dropped?: number }>('import_handoff', {
         dry_run: false,
       });
-      await loadMistakes();
-      if (sheet) await loadSheet(courseId, sheet.id);
+      await Promise.all([loadMistakes(), sheet ? reloadSheet(courseId, sheet.id) : undefined]);
       showToast(
         t('exercise.wb.toast.imported', {
           memories: r.memories ?? 0,
@@ -655,7 +883,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
         sheet_id: sheet.id,
         text,
       });
-      setSheet(r.sheet);
+      applySheet(courseId, r.sheet);
       setLessonDraft('');
       showToast(t('exercise.wb.toast.lessonAdded'));
     } catch (e) {
@@ -672,19 +900,20 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
         sheet_id: sheet.id,
         lesson_id: lessonId,
       });
-      setSheet(r.sheet);
+      applySheet(courseId, r.sheet);
     } catch (e) {
       showToast(t('exercise.common.deleteFailed', { error: (e as Error).message }));
     }
   };
 
+  /** 失败时抛错：错题面板据此提示（不能在这里吞掉，否则面板会照样提示"已保存"）。 */
   const patchMistake = async (id: string, patch: { lesson?: string; mastered?: boolean; tags?: string[] }): Promise<void> => {
     await apiPost('patch_mistake', { id, patch });
     await loadMistakes();
   };
 
   const jumpToMistake = async (cid: string, sid: string, problemId: string): Promise<void> => {
-    await selectSheet(cid, sid);
+    if (!(await openSheet(cid, sid))) return;
     window.setTimeout(() => {
       document.getElementById(`lec-problem-${problemId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }, 120);
@@ -710,92 +939,15 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
   const renderCard = (p: ProblemView): JSX.Element | null => {
     if (!sheet) return null;
     return (
-                  <ProblemCard
-                    key={`${courseId}/${sheet.id}/${p.id}`}
-                    problem={p}
-                    pageImageUrl={pageUrlOf(p.page)}
-                    busy={busyIds.has(p.id)}
-                    mistakeCount={p.mistakes.length}
-                    onSave={(patch) => saveProblem(p.id, patch)}
-                    onCheck={() => void checkProblem(p.id)}
-                    isPart={!!p.group}
-                    onSplitParts={p.group ? undefined : () => void splitParts(p.id)}
-                    onAsk={(question: string, history: AskTurnView[]) =>
-                      apiPost<AskResult>('ask', { course_id: courseId, sheet_id: sheet.id, problem_id: p.id, question, history })
-                    }
-                    onCompute={(draft: string) =>
-                      apiPost<ComputeResultView>('compute', { course_id: courseId, sheet_id: sheet.id, problem_id: p.id, draft })
-                    }
-            onApproach={() =>
-              apiPost<ApproachResult & { ok: boolean; error?: string }>('approach', {
-                course_id: courseId,
-                sheet_id: sheet.id,
-                problem_id: p.id,
-              })
-            }
-                    imageUrl={(name) =>
-                      `${API_BASE}?action=attachment&course=${encodeURIComponent(courseId)}&sheet=${encodeURIComponent(sheet.id)}&name=${encodeURIComponent(name)}`
-                    }
-                    onAttachImage={async (file) => {
-                      setBusyFor(p.id, true);
-                      try {
-                        const base64 = await readFileAsBase64(file);
-                        const r = await apiPost<{ sheet: SheetView }>('add_attachment', {
-                          course_id: courseId,
-                          sheet_id: sheet.id,
-                          problem_id: p.id,
-                          base64,
-                          caption: file.name.replace(/\.[a-z0-9]+$/i, ''),
-                        });
-                        setSheet(r.sheet);
-                        showToast(t('exercise.wb.toast.imageAttached', { name: file.name }));
-                      } catch (e) {
-                        showToast(t('exercise.wb.toast.uploadFailed', { error: (e as Error).message }));
-                      } finally {
-                        setBusyFor(p.id, false);
-                      }
-                    }}
-                    onDeleteImage={async (imageId) => {
-                      try {
-                        const r = await apiPost<{ sheet: SheetView }>('delete_attachment', {
-                          course_id: courseId,
-                          sheet_id: sheet.id,
-                          problem_id: p.id,
-                          image_id: imageId,
-                        });
-                        setSheet(r.sheet);
-                      } catch (e) {
-                        showToast(t('exercise.common.deleteFailed', { error: (e as Error).message }));
-                      }
-                    }}
-                    onRebuttal={async (text) => {
-                      setBusyFor(p.id, true);
-                      try {
-                        const r = await apiPost<{ sheet: SheetView }>('rebut', {
-                          course_id: courseId,
-                          sheet_id: sheet.id,
-                          problem_id: p.id,
-                          text,
-                        });
-                        setSheet(r.sheet);
-                        const last = r.sheet.problems.find((x) => x.id === p.id)?.rebuttals.at(-1);
-                        showToast(
-                          last?.outcome === 'conceded'
-                            ? t('exercise.wb.toast.rebuttalConceded')
-                            : last?.outcome === 'upheld'
-                              ? t('exercise.wb.toast.rebuttalUpheld')
-                              : t('exercise.wb.toast.rebuttalPartial'),
-                        );
-                      } catch (e) {
-                        showToast(t('exercise.wb.toast.rebuttalFailed', { error: (e as Error).message }));
-                      } finally {
-                        setBusyFor(p.id, false);
-                      }
-                    }}
-                    onCollectMistake={() => void collectMistake(p.id)}
-                    onDelete={() => void deleteProblem(p.id)}
-                    onToast={showToast}
-                  />
+      <ProblemCardItem
+        key={`${courseId}/${sheet.id}/${p.id}`}
+        courseId={courseId}
+        sheetId={sheet.id}
+        problem={p}
+        busy={busyIds.has(p.id)}
+        pageImageUrl={pageUrlOf(p.page)}
+        actions={cardActions}
+      />
     );
   };
 
@@ -937,7 +1089,7 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
                             type="button"
                             className="lec-unit"
                             data-active={c.course_id === courseId && sheet?.id === m.id ? '1' : '0'}
-                            onClick={() => void selectSheet(c.course_id, m.id)}
+                            onClick={() => void openSheet(c.course_id, m.id)}
                             title={t('exercise.wb.unitTitle', {
                               answered: m.answered,
                               total: m.total,
@@ -1111,10 +1263,10 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
                 busy={busy}
                 onPatch={patchMistake}
                 onDelete={async (id) => {
+                  // 失败时抛错，错题面板负责提示
                   await apiPost('delete_mistake', { id });
-                  await loadMistakes();
                   // 题卡上的「已加入错题本」也跟着变（服务端已把 id 从题目上摘掉）
-                  if (courseId && sheet) await loadSheet(courseId, sheet.id);
+                  await Promise.all([loadMistakes(), courseId && sheet ? reloadSheet(courseId, sheet.id) : undefined]);
                 }}
                 onJump={(cid, sid, pid) => void jumpToMistake(cid, sid, pid)}
                 onSyncWorldbook={() => void syncWorldbook()}
@@ -1211,9 +1363,9 @@ export function Workbench({ onClose, standalone = false }: WorkbenchProps): JSX.
         defaultCourse={courseId}
         onClose={() => setImportOpen(false)}
         onImported={async (cid, s, warnings) => {
-          await loadCourses();
-          await selectSheet(cid, s.id);
-          if (warnings.length) showToast(warnings.join('\n'));
+          // 导入对话框不等这个回调：这里自己兜住错误，不留未处理的 rejection
+          await loadCourses().catch(() => undefined);
+          if ((await openSheet(cid, s.id)) && warnings.length) showToast(warnings.join('\n'));
         }}
         onToast={showToast}
       />

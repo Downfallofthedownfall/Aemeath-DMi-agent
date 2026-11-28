@@ -63,6 +63,50 @@ function macroNote(from: string, lang: Lang): string | undefined {
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** 每个宏的替换正则只编一次（答案框每次按键都会对每个公式跑一遍归一化）。 */
+const MACRO_RES = new Map(MATHLIVE_MACROS.map((m) => [m.from, new RegExp(`${escapeRe(m.from)}(?![A-Za-z])`, 'g')]));
+/** 快速预判：所有宏都以这几个前缀开头。 */
+const MACRO_HINT_RE = /\\(?:placeholder|differential|exponentialE|imaginary)/;
+
+/**
+ * KaTeX 渲染缓存（按 displayMode + 源码，LRU）。
+ *
+ * 答案框每次按键都要把整段答案里的公式检查一遍（collectMathIssuesInText），预览又要再渲染一遍；
+ * 早先每次都是真渲染，50 个公式的答案一次按键 ~7ms。缓存后只有正在改的那个公式会真的解析。
+ * 渲染结果只取决于源码和 displayMode（选项是固定的），所以可以安全复用。
+ */
+const RENDER_CACHE_MAX = 400;
+const renderCache = new Map<string, { html: string; error: string | null }>();
+
+/** 用固定选项渲染一段 TeX；失败时 `error` 是 KaTeX 的原始报错、`html` 为空。 */
+export function renderKatexCached(src: string, display: boolean): { html: string; error: string | null } {
+  const key = (display ? 'D' : 'I') + src;
+  const hit = renderCache.get(key);
+  if (hit) {
+    // 刷新 LRU 次序
+    renderCache.delete(key);
+    renderCache.set(key, hit);
+    return hit;
+  }
+  let out: { html: string; error: string | null };
+  try {
+    out = {
+      html: katex.renderToString(src, { displayMode: display, throwOnError: true, strict: 'ignore', trust: false }),
+      error: null,
+    };
+  } catch (e) {
+    out = { html: '', error: (e as Error).message ?? String(e) };
+    // 浏览器里 KaTeX 还没加载完（client/katex-runtime.ts）：不是公式的错，不缓存
+    if ((e as { transient?: boolean }).transient) return out;
+  }
+  renderCache.set(key, out);
+  if (renderCache.size > RENDER_CACHE_MAX) {
+    const oldest = renderCache.keys().next().value;
+    if (oldest !== undefined) renderCache.delete(oldest);
+  }
+  return out;
+}
+
 /**
  * 把 MathLive 方言归一成 KaTeX 能吃的写法。
  *
@@ -72,8 +116,10 @@ const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 export function normalizeMathLive(tex: string, lang: Lang = 'zh'): { tex: string; replaced: MacroReplacement[] } {
   let out = tex ?? '';
   const replaced: MacroReplacement[] = [];
+  // 绝大多数公式里根本没有 MathLive 宏：省掉逐个正则
+  if (!MACRO_HINT_RE.test(out)) return { tex: out.replace(/\{\{\}\}/g, '{}'), replaced };
   for (const macro of MATHLIVE_MACROS) {
-    const re = new RegExp(`${escapeRe(macro.from)}(?![A-Za-z])`, 'g');
+    const re = MACRO_RES.get(macro.from)!;
     const before = out;
     out = out.replace(re, macro.to);
     if (out !== before) replaced.push({ from: macro.from, to: macro.to, note: macroNote(macro.from, lang) });
@@ -131,22 +177,18 @@ export function collectMathIssues(tex: string, opts: { max?: number; lang?: Lang
   const seen = new Set<string>();
 
   for (let i = 0; i < max; i++) {
-    try {
-      katex.renderToString(src, { throwOnError: true, strict: 'ignore', displayMode: false, trust: false });
-      return issues;
-    } catch (e) {
-      const message = (e as Error).message ?? String(e);
-      const cmd = UNDEFINED_RE.exec(message)?.[1];
-      if (!cmd || seen.has(cmd)) return issues;
-      seen.add(cmd);
-      issues.push({
-        command: cmd,
-        position: Number(POSITION_RE.exec(message)?.[1] ?? -1),
-        message,
-        hint: hintForCommand(cmd, opts.lang ?? 'zh'),
-      });
-      src = src.replace(new RegExp(`${escapeRe(cmd)}(?![A-Za-z])`), '\\mathrm{x}');
-    }
+    const message = renderKatexCached(src, false).error;
+    if (message === null) return issues;
+    const cmd = UNDEFINED_RE.exec(message)?.[1];
+    if (!cmd || seen.has(cmd)) return issues;
+    seen.add(cmd);
+    issues.push({
+      command: cmd,
+      position: Number(POSITION_RE.exec(message)?.[1] ?? -1),
+      message,
+      hint: hintForCommand(cmd, opts.lang ?? 'zh'),
+    });
+    src = src.replace(new RegExp(`${escapeRe(cmd)}(?![A-Za-z])`), '\\mathrm{x}');
   }
   return issues;
 }

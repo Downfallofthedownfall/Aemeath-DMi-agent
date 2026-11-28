@@ -16,6 +16,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { katexDistDir, readKatexFont } from './pdf-math.js';
 import { join } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 /** 挂载点（与前端常量一致）。 */
 export const ASSETS_PREFIX = '/aemeath/api/exercise/assets';
@@ -57,7 +58,24 @@ export function serveExerciseAsset(req: IncomingMessage, res: ServerResponse, ur
     return true;
   }
 
-  // 2) 字体：只允许白名单里的 KaTeX_*.{woff2,woff,ttf}
+  // 2) KaTeX 本体（前端按需 import，见 client/katex-runtime.ts；由 build-client.mjs 产出到 lib/）
+  if (rel === 'katex.mjs') {
+    const p = fileURLToPath(new URL('./katex.mjs', import.meta.url));
+    if (!existsSync(p)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('katex.mjs not built (run build-client.mjs)');
+      return true;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/javascript; charset=utf-8',
+      // 随构建变化，缓存短一点（与 CSS 一致）
+      'Cache-Control': 'public, max-age=300',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(readFileSync(p));
+    return true;
+  }
+
+  // 3) 字体：只允许白名单里的 KaTeX_*.{woff2,woff,ttf}
   if (rel.startsWith('fonts/')) {
     const name = rel.slice('fonts/'.length);
     const body = readKatexFont(name);
