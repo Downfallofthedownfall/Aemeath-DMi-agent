@@ -32,6 +32,15 @@
       name: '@deepseek-ai/dsh-storage-domain'
       config:
         backend: json
+# —— 重新启用凭据服务（headless bundle 默认禁用）——
+#    dsh-headless 的 cordis.patch.yml 把 credentials 行设成 disabled: true
+#    （"One-shot jobs use launch-time credentials instead of the interactive store"）。
+#    这个 profile 是本机冒烟 / 基准用的，要和 Web 版用同一份已保存的 key
+#    （$DSH_HOME/.credentials.yaml，由设置页「模型」写入；环境变量 DEEPSEEK_API_KEY 仍是兜底）。
+#    不启用的后果（2026-11-28 真机）：模型请求报 MISSING_CREDENTIAL；Aemeath 插件改成懒取凭据
+#    之前，aemeath-common / aemeath-memory 还会因 inject 了 credentials 而永不激活。
+- id: credentials
+  disabled: false
 # —— 插入 Aemeath 插件 ——
 - insert:
     - id: aemeath-common

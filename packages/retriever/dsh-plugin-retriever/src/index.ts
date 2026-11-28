@@ -14,7 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { resolveRole, registerVolatileSettings } from '@aemeath/dsh-plugin-common';
+import { resolveRole, registerVolatileSettings, shouldInjectForStep } from '@aemeath/dsh-plugin-common';
 import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type {} from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-settings';
@@ -137,8 +137,9 @@ export function apply(ctx: Context, config: RetrieverConfig): void {
 
     if (!runtime.enabled) return decision;
 
-    // 只在本轮第一步注入（与 memory/worldbook/workflow 对齐，防多 step 上下文线性膨胀）
-    if (payload.step !== 1) return decision;
+    // 只在本轮第一步、或回合中途有用户新输入时注入（与 memory/worldbook/workflow 对齐，
+    // 防工具循环多 step 上下文线性膨胀；见 common 的 shouldInjectForStep）
+    if (!shouldInjectForStep(payload.step, decision.messages)) return decision;
 
     // 会话 → 全局默认 → 配置（全局默认排前面会短路会话级，见 common 的 resolveRole）
     const preset = resolveRole(ctx, payload.agent.session, config.defaultPreset);

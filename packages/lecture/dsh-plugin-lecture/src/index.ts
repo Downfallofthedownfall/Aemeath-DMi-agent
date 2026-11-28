@@ -27,12 +27,12 @@ import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { existsSync, writeFileSync, mkdirSync, readFileSync, rmSync, readdirSync } from 'node:fs';
 import { hostname } from 'node:os';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
-import { credentialRef } from '@deepseek-ai/dsh-credentials';
-import { registerVolatileSettings, rejectUnauthenticated } from '@aemeath/dsh-plugin-common';
+import { registerVolatileSettings, rejectUnauthenticated, resolveCredential } from '@aemeath/dsh-plugin-common';
 import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type {} from '@deepseek-ai/dsh-settings';
 import type {} from '@deepseek-ai/dsh-credentials';
@@ -58,7 +58,8 @@ import { emptyCourseIndex, type RawChunk, type UnitMeta, type ProcessingRecord, 
 export const name = 'aemeath-lecture';
 // webServer 可选（inject 里带上会在 headless profile 缺服务时抛错，
 // 故用 reflect.get 惰性取——见下方 HTTP 桥接线）。
-export const inject = ['tools', 'settings', 'credentials'];
+// 不含 'credentials'：headless bundle 禁用了它，写进来整个插件就不激活（见 common 的 resolveCredential）。
+export const inject = ['tools', 'settings'];
 
 /**
  * 本进程的 profile 名（用于课堂指针的归属判定）。
@@ -277,15 +278,22 @@ export async function apply(ctx: Context, config: LectureConfig): Promise<void> 
   log(`已挂载：dataDir=${store.rootPath} transcribe=${transcribeEnabled} handoffDir=${handoffDir}`);
 
   // ---- LLM 通道（照 memory 的 resolveLlmKey 模式） ----
-  const resolveLlmKey = async (): Promise<string> => {
-    if (llm.apiKey) return llm.apiKey;
-    try {
-      const resolved = await ctx.credentials?.resolve(credentialRef('DEEPSEEK_API_KEY'));
-      return resolved?.value ?? '';
-    } catch {
-      return '';
-    }
-  };
+  // 凭据服务懒取（不写进 inject：headless 没有它，见 common 的 resolveCredential）
+  const resolveLlmKey = async (): Promise<string> => llm.apiKey || (await resolveCredential(ctx, 'DEEPSEEK_API_KEY'));
+
+  /**
+   * 工具调用的取消信号（下面 tools/execute 中间件给 lecture_* 工具设置）。
+   *
+   * dsh 0.2.x 中止回合后仍会**等已启动的工具结算**（dsh-tools batch.ts）。复盘的对照 / 追问 /
+   * 候选生成都在工具里同步等 LLM（高推理，单次最长 60s），不转发 signal 的话停止按钮要等它跑完。
+   * 取消时 callLlm 按普通失败返回（reason = 已取消）：复盘的失败路径本来就是「保留状态、
+   * 提示用 lecture_review_next 重试」，不会写假记录。
+   * 见 docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §2.3。
+   */
+  const toolScope = new AsyncLocalStorage<{ signal?: AbortSignal }>();
+  ctx.on('tools/execute', (exec, next) =>
+    exec.name.startsWith('lecture_') ? toolScope.run({ signal: exec.signal }, next) : next(),
+  );
 
   /**
    * 一次 LLM 调用的结果：失败时 text 为 null，reason 写明原因（成功时为空串）。
@@ -332,11 +340,12 @@ export async function apply(ctx: Context, config: LectureConfig): Promise<void> 
       // 只有显式传了才带上，留给将来真的需要封顶的场景。
       if (typeof opts.maxTokens === 'number') body.max_tokens = opts.maxTokens;
 
+      const cancel = toolScope.getStore()?.signal;
       const resp = await fetch(`${llm.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(LLM_TIMEOUT_MS),
+        signal: cancel ? AbortSignal.any([cancel, AbortSignal.timeout(LLM_TIMEOUT_MS)]) : AbortSignal.timeout(LLM_TIMEOUT_MS),
       });
 
       if (!resp.ok) {
@@ -397,6 +406,10 @@ export async function apply(ctx: Context, config: LectureConfig): Promise<void> 
       }
       return { text: content, reason: '' };
     } catch (e) {
+      if (toolScope.getStore()?.signal?.aborted) {
+        log(`LLM 调用已取消（${opts.purpose}）：用户停止了这一轮`);
+        return { text: null, reason: tr('已取消（用户停止了这一轮）', 'cancelled (the turn was stopped)') };
+      }
       // `fetch failed` 本身没有信息量 —— 真正的原因（ECONNREFUSED、
       // 证书错误、超时）在 cause 里，一并带出来。
       const err = e as Error & { cause?: { code?: string; message?: string } };
@@ -814,8 +827,10 @@ export async function apply(ctx: Context, config: LectureConfig): Promise<void> 
         };
         cur.chunks.push(chunk);
         persist(cur);
-        // 后台转录（D3）：不阻塞、结果只落后端
-        if (transcribeEnabled) void runTranscribe(cur, chunk);
+        // 后台转录（D3）：不阻塞、结果只落后端。
+        // toolScope.exit：后台任务不属于这次工具调用，不能继承它的取消信号 ——
+        // 否则用户停掉这一轮，已经交出去的这块转录也被一起中止、静默跳过。
+        if (transcribeEnabled) void toolScope.exit(() => runTranscribe(cur, chunk));
         return ok({
           chunk_seq: seq,
           chunk_count: cur.chunks.length,
@@ -840,6 +855,7 @@ export async function apply(ctx: Context, config: LectureConfig): Promise<void> 
   registerTool(
     defineTool({
       name: 'lecture_status',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '查看课堂记录状态。**这也是查"有哪些课"的入口** —— 没有进行中的课堂时，' +
         '它会列出磁盘上所有课程与单元（course_id / 标题 / 日期 / 是否已复盘）。' +
@@ -1275,6 +1291,7 @@ export async function apply(ctx: Context, config: LectureConfig): Promise<void> 
   registerTool(
     defineTool({
       name: 'lecture_read',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '读某一讲的课堂笔记正文（markdown，公式是 $…$ 形式）。' +
         '用来回答"课堂讲了什么""这一节的笔记是什么"这类问题 —— ' +
@@ -1552,6 +1569,7 @@ export async function apply(ctx: Context, config: LectureConfig): Promise<void> 
   registerTool(
     defineTool({
       name: 'lecture_imported',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '查"从课堂复盘导入到记忆里的内容"（学习短板、知识点、学习状态）。' +
         '回答"课堂讲了什么/我哪块弱"时用它 —— **不要**用 lecture_status 找导入内容，' +

@@ -4,7 +4,7 @@
 //   1. 日志 [前缀] 约定（模块头注释块，日志带 [aemeath-common]）
 //   2. aemeath/version 冒烟工具（验证工具注册 + 会话日志）
 //   3. 双人格注册：agent/created → agent 作用域 shadowing 人格段
-//      （deployment:persona 槽，按 agent.id 选文本；不全局冲突）
+//      （deployment:persona-prefix 槽，按 agent.id 选文本；遮蔽全局 personaPrefix）
 //   4. OOC 规则层：agent/pre-step 检查上一轮 assistant 输出，
 //      命中角色禁止模式 → [OOC] 日志 + steer 纠偏（规则函数纯函数，
 //      可单测；LLM 判定层留待 M6）
@@ -23,11 +23,13 @@ import { lookup } from 'node:dns/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { credentialRef } from '@deepseek-ai/dsh-credentials';
+import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
 import type {} from '@deepseek-ai/dsh-settings';
 // DSH 0.2.0：'loader/volatile-update' 事件由 cordis-plugin-loader 声明，
 // 仅派发给拥有该条目的 fiber（插件借此感知自己 volatile 配置的热更新）。
@@ -77,11 +79,28 @@ export interface AemeathPluginSource {
   sections?: readonly { name: string; text: string }[];
 }
 
+/**
+ * 关系线索在运行时上下文里的位置：排在 dsh 自带的运行时事实（工作目录 100 … web surface 210）之后。
+ * 外部贡献可用任意有限值（dsh-system-prompt README）。
+ */
+export const RELATIONSHIP_CONTEXT_ORDER = 300;
+
 export const name = 'aemeath-common';
-export const inject = ['tools', 'systemPrompt', 'agents', 'credentials', 'settings'];
+// 不含 'credentials'：headless bundle 禁用了它，写进来整个插件就不激活（见 resolveCredential）。
+export const inject = ['tools', 'systemPrompt', 'agents', 'settings'];
 
 /** 当前 v2 版本标识（M0）。 */
 export const VERSION = '2.0.0-m0';
+
+/** 实际加载的 dsh 版本（读 @deepseek-ai/dsh-agent 的 package.json；读不到为 'unknown'）。 */
+export function installedDshVersion(): string {
+  try {
+    const pkg = createRequire(import.meta.url)('@deepseek-ai/dsh-agent/package.json') as { version?: string };
+    return pkg.version ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 /**
  * 爱弥斯（陪伴角色）看不到的工具：学习 / 解题 / 课堂 / 习题全部属于学霸。
@@ -253,6 +272,28 @@ export function sessionPresetOf(ctx: unknown, session: unknown): string | undefi
   }
 }
 
+/**
+ * 读一个凭据（如 'DEEPSEEK_API_KEY'）：先问 dsh 的 credentials 服务，没有服务 / 没存 / 读失败
+ * 时退回进程环境变量；都没有返回 ''。
+ *
+ * ⚠️ Aemeath 插件**不要**把 'credentials' 写进 inject。这个 cordis 只有必需依赖，而 dsh 的
+ *   headless bundle 有意禁用 credentials 服务（「One-shot jobs use launch-time credentials
+ *   instead of the interactive store」）。写进 inject 的插件在 headless 下永远 pending ——
+ *   真机：aemeath-common / aemeath-memory 在 aemeath-run 里从不激活，人格 / OOC / 记忆全没了。
+ *   凭据只是 LLM key 的来源之一，用时经 reflect 懒取即可；headless 一次性任务按 dsh 的设计
+ *   从启动环境拿 key，正好对上环境变量兜底。
+ */
+export async function resolveCredential(ctx: unknown, name: string): Promise<string> {
+  try {
+    const credentials = hostService<{ resolve?: (ref: ReturnType<typeof credentialRef>) => Promise<{ value?: string } | undefined> }>(ctx, 'credentials');
+    const value = (await credentials?.resolve?.(credentialRef(name)))?.value;
+    if (value) return value;
+  } catch {
+    /* 服务缺失 / 读失败：退回环境变量 */
+  }
+  return process.env[name] ?? '';
+}
+
 /** 取会话的 header（projection 与旧 API 都需要它）。 */
 function headerOf(session: unknown): { agentPreset?: string } | undefined {
   const h = (session as { header?: unknown } | undefined)?.header;
@@ -291,7 +332,8 @@ export function resolvePresetCompat(ctx: unknown, session: unknown): string | un
 // 读方通过本层的 `readSetting(ns, field)` 统一取值——语义与旧的
 // `ctx.settings.get(ns)?.field` 对齐，且天然支持热更新（每次调用都 .get()）。
 //
-// 兼容策略：新 CLI 走注册表；若将来仍在旧 CLI 上跑，回退 ctx.settings.get。
+// 2026-11-28：删掉了「旧 CLI 回退 ctx.settings.get」—— 0.2.x 的 settings 服务没有 get(ns)，
+// 那条路径只会返回 undefined；项目已钉在 0.2.2（审计文档 §4.2）。
 // ============================================================
 
 /** 一个命名空间当前生效的值（惰性求值，保证读到热更新后的最新值）。 */
@@ -310,23 +352,15 @@ export function registerSettingsReader(ns: string, reader: SettingsReader): void
 }
 
 /**
- * 读取某命名空间的当前值（兼容 0.2.0 注册表与 0.1.1 的 ctx.settings.get）。
- * @returns 值对象；未登记/不可用时 undefined
+ * 读取某命名空间的当前值（Aemeath 各插件经 registerVolatileSettings 登记的读表）。
+ * `ctx` 参数保留只为调用点不用改；0.2.x 没有跨命名空间读的宿主 API。
+ * @returns 值对象；未登记/读失败时 undefined
  */
-export function readSetting(ctx: unknown, ns: string): Record<string, unknown> | undefined {
+export function readSetting(_ctx: unknown, ns: string): Record<string, unknown> | undefined {
   const reader = settingsReaders.get(ns);
-  if (reader) {
-    try {
-      return reader();
-    } catch {
-      /* 读失败：落到旧路径兜底 */
-    }
-  }
-  // 旧 CLI（0.1.1）兜底：ctx.settings.get(settingsNamespace(ns))
+  if (!reader) return undefined;
   try {
-    const settings = (ctx as { settings?: { get?: (k: unknown) => unknown } } | undefined)?.settings;
-    const value = settings?.get?.(ns);
-    return value && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
+    return reader();
   } catch {
     return undefined;
   }
@@ -334,8 +368,10 @@ export function readSetting(ctx: unknown, ns: string): Record<string, unknown> |
 
 /**
  * 全局默认角色：registry 的 defaultId（官方实现 `selectedDefault.get() ?? default`，
- * 权威且支持热更新）；服务缺失时兼容读 settings（0.2.0 行 id 'agent-preset-registry'，
- * 0.1.1 为 'agent-presets'）。
+ * 权威且支持热更新）。服务缺失（不挂 preset 注册表的 profile）时 undefined，调用方回退配置。
+ *
+ * 早先这里还有一条「读 settings 'agent-preset-registry' / 'agent-presets'」的兼容路径：
+ * 没有插件登记这两个命名空间，只能靠 0.1.1 的 ctx.settings.get 读到，0.2.x 上恒为 undefined，已删。
  *
  * ⚠️ 这是**全局**默认，不是"当前会话的角色" —— 会话内的角色要用 resolveRole()。
  */
@@ -344,15 +380,9 @@ export function globalDefaultRole(ctx: unknown): string | undefined {
     const presets = hostService<{ defaultId?: string }>(ctx, 'agentPresets');
     if (typeof presets?.defaultId === 'string' && presets.defaultId) return presets.defaultId;
   } catch {
-    /* 服务缺失：落到兼容读 */
+    /* 服务缺失：调用方回退配置 */
   }
-  try {
-    const ap = readSetting(ctx, 'agent-preset-registry') ?? readSetting(ctx, 'agent-presets');
-    const v = ap?.selectedDefault ?? ap?.default;
-    return typeof v === 'string' ? v : undefined;
-  } catch {
-    return undefined;
-  }
+  return undefined;
 }
 
 /**
@@ -566,14 +596,9 @@ async function systemApproval(toolName: string, reason: string, detail: string, 
  * 结果恒为 zh —— 英文界面下人格文件和系统审批弹窗一直是中文。
  */
 function currentLocale(ctx: Context): string {
-  const reported = uiLocale(ctx);
-  if (reported) return reported;
-  try {
-    const v = readSetting(ctx, 'locale');
-    return v?.preference === 'en' ? 'en' : 'zh';
-  } catch {
-    return 'zh';
-  }
+  // 平台 locale 插件的 preference 是它自己的 volatile 配置，0.2.x 读不到（原来这里读的
+  // 'locale' 命名空间没人登记，恒为 zh，已删）；以前端上报的 aemeath-ui.locale 为准。
+  return uiLocale(ctx) || 'zh';
 }
 
 /**
@@ -726,6 +751,120 @@ export function extractText(blocks: readonly { type?: string; text?: string }[] 
     .trim();
 }
 
+/** 一批消息里用户本人（source.kind === 'user'）最后一条的文本；插件注入的消息不算。没有则 ''。 */
+export function userTextOf(messages: readonly { role?: string; source?: { kind?: string }; content?: unknown }[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role === 'user' && m.source?.kind === 'user') {
+      return extractText(m.content as { type?: string; text?: string }[] | undefined);
+    }
+  }
+  return '';
+}
+
+/**
+ * RAG 类 pre-step 注入（记忆召回 / 讲义 / 世界书 / 解题规范）该不该在这一步跑：
+ * 回合第一步，或者这批消息里有用户本人的新输入。
+ *
+ * 只看 `step === 1` 的初衷是「工具循环的后续步骤别重复注入」（注入的消息留在历史里，
+ * 每步重发会线性膨胀）。但用户在回合进行中追问（steer）时，新问题进的是 step > 1，
+ * 检索就被跳过了。工具循环的后续步骤里没有用户消息，所以加这一条不会带来重复注入。
+ * 见 docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §3.2。
+ */
+export function shouldInjectForStep(step: number, messages: readonly { role?: string; source?: { kind?: string }; content?: unknown }[]): boolean {
+  return step === 1 || userTextOf(messages) !== '';
+}
+
+/** 派生历史里最后一条 assistant 消息的纯文本；没有则 ''。 */
+export function lastAssistantText(messages: readonly { role?: string; content?: unknown }[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.role === 'assistant') return extractText(m.content as { type?: string; text?: string }[] | undefined);
+  }
+  return '';
+}
+
+/**
+ * OOC 纠偏用的 steer 消息。
+ *
+ * ⚠️ dsh 0.2.x 的 `agent.steer()` 要完整的 UserMessage（id / role / 生产者 source）。
+ *   早先传的是裸 `{ content }` 再 `as never` 压掉类型报错：消息能进 inbox，但下一个 step
+ *   领取时 loop 读 `message.source.kind`（dsh-agent-loop/src/agent.ts）直接抛 TypeError，
+ *   整个回合以错误结束。必须经 createUserMessage 生成。
+ */
+export function oocCorrectionMessage(text: string, summary: string) {
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: { kind: 'aemeath-common', form: 'notice', summary },
+  });
+}
+
+/** 防无界增长的「每回合只做一次」登记：新登记返回 true，已登记返回 false。超上限淘汰最旧。 */
+export function markOncePerTurn(seen: Map<string, number>, key: string, max = 2000): boolean {
+  if (seen.has(key)) return false;
+  seen.set(key, 1);
+  while (seen.size > max) {
+    const oldest = seen.keys().next().value;
+    if (oldest === undefined) break;
+    seen.delete(oldest);
+  }
+  return true;
+}
+
+/** OOC 规则层需要的最小 agent 形状（便于单测用假对象驱动）。 */
+export interface OocAgentLike {
+  id: string;
+  session: { deriveMessages(): readonly { role?: string; content?: unknown }[] };
+  steer(message: ReturnType<typeof oocCorrectionMessage>): void;
+}
+
+export interface OocRulesOptions {
+  /** 规则层开关（volatile，每次读最新值）。 */
+  enabled: () => boolean;
+  /** 本会话的角色与禁止模式。 */
+  rulesFor: (session: unknown) => { preset: string | undefined; forbidPatterns: readonly string[] };
+  /** 与 LLM 判定层共用的「本回合已纠偏」登记，key = `${agent.id}:${turn}`。 */
+  steered: Map<string, number>;
+}
+
+/**
+ * OOC 规则层：挂在 `agent/turn-stopping`（回合关闭前）。
+ *
+ * 早先挂在下一回合的 `agent/pre-step`、检查的是上一回合的回答——用户的新问题先被回答，
+ * 纠偏才追上来。0.2.x 的 turn-stopping 正是为此设计的：监听器发现问题就 steer，
+ * loop 看到新的 next-step 输入会在**同一回合**再跑一步让模型重答。
+ * 每回合最多纠偏一次：重答后再次进入 turn-stopping 时直接放行，回合正常关闭（不会死循环）。
+ */
+export function installOocRules(
+  ctx: { on(name: 'agent/turn-stopping', listener: (payload: { agent: OocAgentLike; turn: number }) => void | Promise<void>): unknown },
+  opts: OocRulesOptions,
+): void {
+  ctx.on('agent/turn-stopping', ({ agent, turn }) => {
+    if (!opts.enabled()) return;
+    const { preset, forbidPatterns } = opts.rulesFor(agent.session);
+    if (!forbidPatterns.length) return;
+    const key = `${agent.id}:${turn}`;
+    if (opts.steered.has(key)) return;
+    let reply = '';
+    try {
+      reply = lastAssistantText(agent.session.deriveMessages());
+    } catch (e) {
+      warn(`读取会话日志失败: ${(e as Error).message}`);
+      return;
+    }
+    const violation = checkOoc(reply, [...forbidPatterns]);
+    if (!violation) return;
+    markOncePerTurn(opts.steered, key);
+    log(`[OOC] preset=${preset} 命中禁止模式 pattern=${violation.pattern} matched=${violation.matched.slice(0, 40)} turn=${turn} → 同回合 steer 重答`);
+    agent.steer(
+      oocCorrectionMessage(
+        `（系统提示）你刚才的回答不符合角色设定（命中禁止项 ${violation.pattern}）。请立即修正：保持角色，不要使用被禁止的表达，直接重答。`,
+        `OOC 纠偏：${violation.pattern}`,
+      ),
+    );
+  });
+}
+
 // ============================================================
 // web_scraper SSRF 防护（S6）：拒绝私网/回环/保留地址，防止模型被诱导
 // 抓取本地服务（含 dsh 自身的管理端点、其他 localhost 应用）。
@@ -765,6 +904,18 @@ async function resolveBlocksPrivate(url: string): Promise<boolean> {
   } catch {
     return true; // URL 非法 / DNS 解析失败：一律拒绝
   }
+}
+
+/**
+ * 工具里发请求 / 起子进程用的中止信号：本次工具调用的取消（`exec.signal`）∪ 自己的超时。
+ *
+ * dsh 0.2.x 中止回合后仍会**等已启动的工具结算**（dsh-tools batch.ts）。只用
+ * `AbortSignal.timeout()` 的工具，用户点停止后还得等它自己超时。
+ * 见 docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §2.3。
+ */
+export function toolSignal(cancel: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const deadline = AbortSignal.timeout(timeoutMs);
+  return cancel ? AbortSignal.any([cancel, deadline]) : deadline;
 }
 
 /** 单次抓取读取的正文上限（工具只回传前 3000 字符，不需要把整个大文件读进内存）。 */
@@ -867,7 +1018,8 @@ export function apply(ctx: Context, config: CommonConfig): void {
         schema: { type: 'string' },
         render: (_args, value) => [{ type: 'text', text: String(value) }],
       },
-      execute: async () => `aemeath ${VERSION} (dsh 0.2.0-rc.2)`,
+      // 报实际装的 dsh 版本（早先写死「dsh 0.2.0-rc.2」，升级两次都没跟着改）
+      execute: async () => `aemeath ${VERSION} (dsh ${installedDshVersion()})`,
     }),
   );
   log('冒烟工具 aemeath/version 已注册');
@@ -909,6 +1061,7 @@ export function apply(ctx: Context, config: CommonConfig): void {
   ctx.tools.register(
     defineTool({
       name: 'get_current_time',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description: '返回当前日期与时间（YYYY-MM-DD HH:mm:ss）。涉及截止日期/今日安排时先调用它。',
       parameters: {},
       output: {
@@ -926,6 +1079,7 @@ export function apply(ctx: Context, config: CommonConfig): void {
   ctx.tools.register(
     defineTool({
       name: 'web_scraper',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '抓取具体网页的正文文本（去除 script/style 与标签，返回前 3000 字符）。用于查证已知 URL 的文章/文档/新闻内容。' +
         '⚠ 搜索不要用它：抓取搜索引擎结果页（bing/google/baidu 的 search URL）会被反爬拦截。搜索请用 dsh 内置 web_search 工具，拿到来源 URL 后再用本工具抓正文。',
@@ -936,7 +1090,7 @@ export function apply(ctx: Context, config: CommonConfig): void {
         schema: { type: 'string' },
         render: (_args, value) => [{ type: 'text', text: String(value) }],
       },
-      execute: async (args: { url: string }) => {
+      execute: async (args: { url: string }, exec) => {
         const url = args.url;
         try {
           // 搜索引擎结果页：反爬必失败，拒绝并指路 dsh 内置 web_search
@@ -946,7 +1100,7 @@ export function apply(ctx: Context, config: CommonConfig): void {
           // S6：SSRF 防护——私网/回环/保留地址或非 http(s) 一律拒绝（重定向的每一跳都校验）
           const resp = await fetchWithSsrfGuard(url, {
             headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-            signal: AbortSignal.timeout(10_000),
+            signal: toolSignal(exec?.signal, 10_000),
           });
           if (!resp) return `Web scraper error: URL 不可访问（拒绝私网/回环/保留地址或非 http(s)）: ${url.slice(0, 120)}`;
           if (!resp.ok) return `Web scraper error: HTTP ${resp.status} (${url})`;
@@ -964,6 +1118,7 @@ export function apply(ctx: Context, config: CommonConfig): void {
   ctx.tools.register(
     defineTool({
       name: 'arxiv_search',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description: '搜索 arXiv 学术论文（标题/作者/摘要，最多 5 篇）。用于查证物理/数学文献。',
       parameters: {
         query: { type: 'string', required: true, description: '检索关键词，如 "harmonic oscillator" 或 "quantum mechanics"（可加 +AND 组合）' },
@@ -972,13 +1127,13 @@ export function apply(ctx: Context, config: CommonConfig): void {
         schema: { type: 'string' },
         render: (_args, value) => [{ type: 'text', text: String(value) }],
       },
-      execute: async (args: { query: string }) => {
+      execute: async (args: { query: string }, exec) => {
         try {
           // 第三关：http → https（明文泄露查询内容）
           const url = `https://export.arxiv.org/api/query?search_query=all:${encodeURIComponent(args.query)}&max_results=5`;
           const resp = await fetch(url, {
             headers: { 'User-Agent': 'Aemeath/1.0' },
-            signal: AbortSignal.timeout(10_000),
+            signal: toolSignal(exec?.signal, 10_000),
           });
           if (!resp.ok) return `arXiv error: HTTP ${resp.status}`;
           const xml = await resp.text();
@@ -1097,8 +1252,12 @@ export function apply(ctx: Context, config: CommonConfig): void {
       // persona 段（A1 稳定核心）：文本来自可缓存的稳定字符串（personaTextFor 按
       // role+locale 缓存），每次 assembly 命中缓存返回同一串；切换实时角色/locale 时
       // cache-miss 重新读文件。跟随前端实时角色（agent-presets.default），切换即生效。
+      //
+      // 段名用 dsh 官方的人格槽位 `deployment:persona-prefix`（dsh-system-prompt 导出）：
+      // agent 作用域的同名段会**遮蔽**全局那段（profile 的 personaPrefix）。早先叫
+      // `deployment:persona`，两段并存 —— personaPrefix 一旦填了就是两份人格。
       agent.ctx.systemPrompt.section({
-        name: 'deployment:persona',
+        name: PERSONA_PREFIX_SECTION,
         order: 0,
         text: () => personaTextFor(agent),
       });
@@ -1115,10 +1274,20 @@ export function apply(ctx: Context, config: CommonConfig): void {
         order: 2,
         text: () => craftDirective(uiLocale(agent.ctx)),
       });
-      // ⚠️ 这里原来有一段 aemeath:runtime-context，把【近期关系线索】放进系统提示。
-      //   系统提示一变，dsh 就把**完整提示词**再追加一份进历史（5000+ 字）——
-      //   每次情绪变化上下文都涨一大截，所谓"保住缓存"恰恰相反。
-      //   线索改走下面 agent/pre-step 的普通注入，只有内容变了才发一次。
+      // 【近期关系线索】（A4）走 dsh 的运行时上下文（systemPrompt.context），不进系统提示：
+      //   · 系统提示一变，dsh 就把**完整提示词**再追加一份进历史（5000+ 字）—— 早先放在
+      //     aemeath:runtime-context 段里，每次情绪变化上下文都涨一大截。
+      //   · 后来改成 agent/pre-step 手动注入 + 内存 Map 去重：压缩把旧线索总结掉后 Map 仍记着
+      //     「已发过」→ 不再补发；重启后 Map 清空 → 同样的线索又发一遍。
+      //   context() 由 loop 负责：内容变了才以 <system-reminder> 追加（不破坏缓存前缀），
+      //   新快照取代旧的，压缩后 / 恢复会话后自动补发。见 docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §3.1。
+      //   interpolate:false —— 线索是记忆插件生成的自由文本，含 `{{` 时严格插值会让整次组装失败。
+      agent.ctx.systemPrompt.context({
+        name: 'aemeath:relationship',
+        order: RELATIONSHIP_CONTEXT_ORDER,
+        interpolate: false,
+        text: () => relationshipCueFor(agent.ctx, roleForAgent(agent.session) ?? '').trim(),
+      });
       // A2（借 Cyrene cyrene_harness.md 的 Execution Persona 思路）：紧凑执行人格，
       // 只约束工具调用循环的风格——任务正确 > 清晰 > 人格，不让个性泄漏进工具调用/参数。
       agent.ctx.systemPrompt.section({
@@ -1146,7 +1315,6 @@ export function apply(ctx: Context, config: CommonConfig): void {
   ctx.on('agent/disposed', ({ agent }) => {
     mountedAgentPersonas.delete(agent.id);
     toolRestrictions.delete(agent.id);
-    lastRelationshipCue.delete(agent.id);
   });
   // 空白会话改选角色：dsh 只重组 preset、不重建 agent（事件由 dsh-agent-preset-registry 发出）
   (ctx as unknown as { on(name: string, cb: (sessionId: string, preset: string) => void): void }).on(
@@ -1157,81 +1325,23 @@ export function apply(ctx: Context, config: CommonConfig): void {
     },
   );
 
-  // ---- 2.5) 关系线索注入（A4）：只有线索变了才发，不进系统提示（理由见 mountPersona）----
-  const lastRelationshipCue = new Map<string, string>();
-  ctx.on('agent/pre-step', async (payload, next) => {
-    const decision = await next();
-    if (decision.kind === 'reject' || payload.step !== 1) return decision;
-    const preset = resolvePresetCompat(ctx, payload.agent.session) ?? config.defaultPreset ?? '';
-    const cue = relationshipCueFor(payload.agent.ctx, preset).trim();
-    if (!cue || lastRelationshipCue.get(payload.agent.id) === cue) return decision;
-    lastRelationshipCue.set(payload.agent.id, cue);
-    const injectMsg = createUserMessage({
-      content: [{ type: 'text', text: cue }],
-      source: { kind: 'aemeath-common', form: 'notice', summary: '近期关系线索' },
-    });
-    return { kind: 'enter', messages: [...decision.messages, injectMsg] };
-  });
+  // （2.5 关系线索已并入 mountPersona 的 systemPrompt.context，见那里的注释）
 
-  // ---- 3) OOC 规则层（agent/pre-step） ----
+  // ---- 3) OOC 规则层（agent/turn-stopping：回合关闭前检查本回合回答，同回合重答） ----
+  // 规则层与 LLM 判定层共用：每个 `${agent.id}:${turn}` 最多纠偏一次（agent.id === session.id）
   const steeredTurns = new Map<string, number>();
-  // 第三关：steeredTurns 防无界增长（长跑会话/多 agent 累积），超上限淘汰最旧
-  const STEERED_MAX = 2000;
-  const trimSteered = (): void => {
-    while (steeredTurns.size > STEERED_MAX) {
-      const oldest = steeredTurns.keys().next().value;
-      if (oldest === undefined) break;
-      steeredTurns.delete(oldest);
-    }
-  };
-
-  ctx.on('agent/pre-step', async (payload, next) => {
-    const decision = await next();
-    if (decision.kind === 'reject') return decision;
-
-    if (!runtime.oocRulesEnabled) return decision;
-
-    const preset = resolvePresetCompat(ctx, payload.agent.session) ?? config.defaultPreset;
-    const rules = config.oocRules?.[preset ?? ''];
-    if (!rules?.forbidPatterns?.length) return decision;
-
-    // 检查会话日志中最近一条 assistant 文本（上一轮模型输出）
-    let lastAssistant = '';
-    try {
-      const msgs = payload.agent.session.deriveMessages();
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        const m = msgs[i];
-        if (m.role === 'assistant') {
-          lastAssistant = extractText(m.content as { type?: string; text?: string }[]);
-          break;
-        }
-      }
-    } catch (e) {
-      warn(`读取会话日志失败: ${(e as Error).message}`);
-      return decision;
-    }
-
-    const violation = checkOoc(lastAssistant, rules.forbidPatterns);
-    if (!violation) return decision;
-
-    const key = `${payload.agent.id}:${payload.turn}`;
-    if (steeredTurns.get(key)) return decision; // 每回合最多纠偏一次
-    steeredTurns.set(key, 1);
-    trimSteered();
-
-    log(`[OOC] preset=${preset} 命中禁止模式 pattern=${violation.pattern} matched=${violation.matched.slice(0, 40)} turn=${payload.turn} → steer 纠偏`);
-    payload.agent.steer({
-      content: [
-        {
-          type: 'text',
-          text: `（系统提示）你刚才的回答不符合角色设定（命中禁止项 ${violation.pattern}）。请立即修正：保持角色，不要使用被禁止的表达，直接重答。`,
-        },
-      ],
-    } as never);
-    return decision;
+  /** LLM 判定层「本回合已判定过」（只防重复扣费，不代表已纠偏）。 */
+  const llmJudgedTurns = new Map<string, number>();
+  installOocRules(ctx as unknown as Parameters<typeof installOocRules>[0], {
+    enabled: () => runtime.oocRulesEnabled,
+    rulesFor: (session) => {
+      const preset = resolvePresetCompat(ctx, session) ?? config.defaultPreset;
+      return { preset, forbidPatterns: config.oocRules?.[preset ?? '']?.forbidPatterns ?? [] };
+    },
+    steered: steeredTurns,
   });
 
-  log('OOC 规则层已挂载（agent/pre-step）');
+  log('OOC 规则层已挂载（agent/turn-stopping）');
 
   // ---- 4) OOC LLM 判定层（M6，默认关；assistant 回复后异步判定越界 → steer 纠偏） ----
   // ⚠️ 必须无条件挂载、每次调用时再查开关：早先只在启动时开着才挂，
@@ -1249,20 +1359,13 @@ export function apply(ctx: Context, config: CommonConfig): void {
         .trim();
       if (!text) return;
       const personaName = preset === 'aemeath' ? '爱弥斯（桌宠，活泼俏皮，不讲物理公式）' : 'physicist（物理学霸，严谨专业，不卖萌）';
-      let apiKey = oocLlm.apiKey;
-      if (!apiKey) {
-        try {
-          apiKey = (await ctx.credentials?.resolve(credentialRef('DEEPSEEK_API_KEY')))?.value ?? '';
-        } catch {
-          apiKey = '';
-        }
-      }
+      const apiKey = oocLlm.apiKey || (await resolveCredential(ctx, 'DEEPSEEK_API_KEY'));
       if (!apiKey) return; // 无可用凭据：判定层静默跳过
-      // 每回合最多判定一次（与规则层同款去重，防反复 steer / 重复扣费）
+      // 每回合最多判定一次（防重复扣费）。判定记账与「已纠偏」分开：早先共用一张表、
+      // 在判定前就登记，开了 LLM 层后规则层在 turn-stopping 永远看到「已处理」而跳过。
       const llmTurnKey = `${session.id}:${(event.data as { turn?: number }).turn ?? 0}`;
-      if (steeredTurns.get(llmTurnKey)) return;
-      steeredTurns.set(llmTurnKey, 1);
-      trimSteered();
+      if (steeredTurns.has(llmTurnKey)) return; // 规则层本回合已纠偏
+      if (!markOncePerTurn(llmJudgedTurns, llmTurnKey)) return;
       const resp = await fetch(`${oocLlm.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
@@ -1284,10 +1387,14 @@ export function apply(ctx: Context, config: CommonConfig): void {
       if (parsed.ooc) {
         log(`[OOC-LLM] preset=${preset} 越界（${parsed.reason}）→ steer 纠偏`);
         const agent = ctx.agents.get(session.id);
-        if (agent) {
-          agent.steer({
-            content: [{ type: 'text', text: `（系统提示）你刚才的回答偏离了角色（${parsed.reason}）。请立即修正：保持角色，直接重答。` }],
-          } as never);
+        // 判定是异步回来的：规则层可能已在等待期间纠偏过本回合，别再叠一条
+        if (agent && markOncePerTurn(steeredTurns, llmTurnKey)) {
+          agent.steer(
+            oocCorrectionMessage(
+              `（系统提示）你刚才的回答偏离了角色（${parsed.reason}）。请立即修正：保持角色，直接重答。`,
+              'OOC 纠偏（LLM 判定）',
+            ),
+          );
         }
       }
     } catch {

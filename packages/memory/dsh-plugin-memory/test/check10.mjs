@@ -437,6 +437,16 @@ await t('真管线 T5：step !== 1 不召回、不落盘（多 step 注入膨胀
   assert.equal(h.tables.memories.puts, beforePuts); // 未落盘
 });
 
+await t('回合中途追问（steer，step > 1 且带用户新输入）→ 照样召回（审计文档 §3.2）', async () => {
+  const h = makeHarness();
+  await h.start(baseConfig());
+  await runTurn(h, 's1', '记住，我最喜欢量子力学', '好的');
+  const decision = await preStep(h, { agent: { session: makeSession('s1') }, step: 3 }, '对了，量子力学从哪本书开始？');
+  const text = JSON.stringify(decision.messages ?? []);
+  assert.match(text, /关于用户的记忆/);
+  assert.match(text, /量子力学/);
+});
+
 // ——————————————————————————————————————————————
 // 5) T3：真 runConsolidation（手动入口 + 配置闸门）
 // ——————————————————————————————————————————————
@@ -688,8 +698,11 @@ await t('真管线 LLM claims：LLM 输出被说明文字包裹时经抢救解�
 // 采集：用了工具的一轮，L1 只收用户输入 + 最终输出（真机反馈"思考链也进了 L1"）
 // ——————————————————————————————————————————————
 await t('真管线：工具步骤的过程话与推理块不进 L1，最终回答进', async () => {
+  // 开 LLM 且 minBatch=4：这一轮攒在 L1 里等批次，才能检查「收进去的是什么」。
+  // （纯规则模式下 turn/end 后台会立刻把 L1 规则卸载掉；早先这一步发生在下一个 session/flush。）
+  const fake = installFakeLlm({ memories: [], knowledge: [] });
   const h = makeHarness();
-  await h.start(baseConfig());
+  await h.start(baseConfig({ llm: { enabled: true, apiKey: 'k', baseUrl: 'http://fake', model: 'm', batchSize: 8, minBatch: 4 } }));
   const session = makeSession('tool-turn', 'physicist');
   const ev = (type, data) => h.fire('session/event', session, { type, data });
   const query = '我这学期在准备 Physik 1 的期末，力学的能量守恒还不太熟';
@@ -715,6 +728,7 @@ await t('真管线：工具步骤的过程话与推理块不进 L1，最终回�
   assert.equal(turns[0].query, query);
   assert.equal(turns[0].reply, '能量守恒先抓住 Ek + Ep 不变，下面给你三道练习题。');
   assert.ok(!/先查一下|应该先查/.test(turns[0].reply), '工具前的过程话 / 推理不该进 L1');
+  fake.restore();
 });
 
 // ——————————————————————————————————————————————
@@ -812,5 +826,50 @@ await t('总结层 LLM 一直失败：缓冲满了改走规则兜底，不让最
   }
 });
 
+// ——————————————————————————————————————————————
+// dsh 0.2.x：session/flush 是模型请求 / 工具调用前被**等待**的检查点，不能在里面跑 LLM
+// （docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §2.2）
+// ——————————————————————————————————————————————
+const llmOn = (minBatch) => ({ llm: { enabled: true, apiKey: 'k', baseUrl: 'http://fake', model: 'm', batchSize: 8, minBatch } });
+
+await t('L1 攒批总结在 turn/end 后台完成：攒够 minBatch 不需要任何 flush', async () => {
+  const fake = installFakeLlm({ memories: [{ content: '用户下周要交两次热学作业', category: 'preference', importance: 60, scope: 'mode' }], knowledge: [] });
+  try {
+    const h = makeHarness();
+    await h.start(baseConfig(llmOn(2)));
+    await runTurn(h, 's1', '我下周1号要去交第1次热学作业', '好的');
+    assert.equal(h.tables.l1.all().flat().length, 1, '不足 minBatch 先攒着');
+    assert.ok(!fake.calls.some((c) => String(c.body).includes('总结层')), '不足 minBatch 不调总结 LLM');
+    await runTurn(h, 's1', '我下周2号要去交第2次热学作业', '好的');
+    assert.ok(fake.calls.some((c) => String(c.body).includes('总结层')), '攒够 minBatch 应在 turn/end 后台触发总结');
+    assert.equal(h.tables.l1.all().flat().length, 0, '总结成功后缓冲清空');
+  } finally {
+    fake.restore();
+  }
+});
+
+await t('session/flush 不碰 LLM：缓冲已满批、LLM 永不返回时检查点仍立即结算', async () => {
+  const original = globalThis.fetch;
+  let fetches = 0;
+  globalThis.fetch = () => {
+    fetches++;
+    return new Promise(() => {}); // 模拟卡住的总结请求
+  };
+  try {
+    const h = makeHarness();
+    await h.start(baseConfig(llmOn(1)));
+    // 直接写缓冲（不走 turn/end），模拟「上次没总结完的轮次还在 L1 里」
+    await h.memoryService().l1Append({ sessionId: 's1', query: '我下周三有物理考试', reply: '好的', preset: 'aemeath', ts: Date.now(), kind: 'fact' });
+    const session = makeSession('s1');
+    const settled = await Promise.race([
+      h.pluginCtx().parallel('session/flush', session).then(() => 'settled'),
+      new Promise((r) => setTimeout(() => r('blocked'), 300)),
+    ]);
+    assert.equal(settled, 'settled', 'flush 被总结 LLM 卡住了：用户的下一次模型请求会跟着等');
+    assert.equal(fetches, 0, 'flush 里不应发起任何 LLM 请求');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
 
 console.log(`\n[memory-plugin-e2e] ${passed} 项断言全部通过`);

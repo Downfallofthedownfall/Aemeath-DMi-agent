@@ -5,7 +5,7 @@
 // ============================================================
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { checkOoc, extractText, executionDirective, relationshipCueFor, resolveRole, rejectUnauthenticated, describeToolArgs, registerVolatileSettings, readSetting, fetchWithSsrfGuard, sessionPresetOf, AEMEATH_HIDDEN_TOOLS } from '../lib/index.js';
+import { checkOoc, extractText, executionDirective, relationshipCueFor, resolveRole, rejectUnauthenticated, describeToolArgs, registerVolatileSettings, readSetting, fetchWithSsrfGuard, sessionPresetOf, AEMEATH_HIDDEN_TOOLS, installOocRules, lastAssistantText, markOncePerTurn, oocCorrectionMessage, toolSignal, shouldInjectForStep, userTextOf, installedDshVersion, resolveCredential, apply as applyCommon } from '../lib/index.js';
 
 let passed = 0;
 const t = (name, fn) => {
@@ -278,6 +278,209 @@ t('AEMEATH_HIDDEN_TOOLS 覆盖所有学习类工具（新增工具要加进去�
   assert.ok(names.size > 20, '扫描到的工具太少，正则可能失效了');
   for (const n of names) assert.ok(AEMEATH_HIDDEN_TOOLS.includes(n), n + ' 没有加入 AEMEATH_HIDDEN_TOOLS');
 });
+
+// —— OOC 纠偏（dsh 0.2.2 agent loop 适配，见 docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §2.1） ——
+t('oocCorrectionMessage：完整 UserMessage（loop 领取时会读 id / role / source.kind）', () => {
+  const m = oocCorrectionMessage('重答', 'OOC 纠偏：人家');
+  assert.equal(typeof m.id, 'string');
+  assert.ok(m.id.length > 0);
+  assert.equal(m.role, 'user');
+  assert.equal(m.source.kind, 'aemeath-common');
+  assert.equal(m.source.form, 'notice');
+  assert.equal(m.source.summary, 'OOC 纠偏：人家');
+  assert.deepEqual(m.content, [{ type: 'text', text: '重答' }]);
+  assert.notEqual(oocCorrectionMessage('a', 'b').id, oocCorrectionMessage('a', 'b').id, '每条消息 id 唯一（inbox 拒收重复 id）');
+});
+
+t('lastAssistantText：取最后一条 assistant 的文本', () => {
+  assert.equal(lastAssistantText([]), '');
+  assert.equal(
+    lastAssistantText([
+      { role: 'assistant', content: [{ type: 'text', text: '旧回答' }] },
+      { role: 'user', content: [{ type: 'text', text: '问' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '新' }, { type: 'tool-call' }, { type: 'text', text: '回答' }] },
+      { role: 'tool', content: [] },
+    ]),
+    '新回答',
+  );
+});
+
+t('markOncePerTurn：同 key 只登记一次，超上限淘汰最旧', () => {
+  const seen = new Map();
+  assert.equal(markOncePerTurn(seen, 'a', 2), true);
+  assert.equal(markOncePerTurn(seen, 'a', 2), false);
+  markOncePerTurn(seen, 'b', 2);
+  markOncePerTurn(seen, 'c', 2);
+  assert.deepEqual([...seen.keys()], ['b', 'c']);
+});
+
+{
+  // 用假 ctx / agent 驱动真实监听器
+  const listeners = {};
+  const ctx = { on: (name, fn) => { listeners[name] = fn; } };
+  let enabled = true;
+  let reply = '人家觉得这道题很简单';
+  const steered = new Map();
+  installOocRules(ctx, {
+    enabled: () => enabled,
+    rulesFor: () => ({ preset: 'physicist', forbidPatterns: ['人家', '嘤嘤嘤'] }),
+    steered,
+  });
+  const sent = [];
+  const agent = {
+    id: 's1',
+    session: { deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: '问' }] }, { role: 'assistant', content: [{ type: 'text', text: reply }] }] },
+    steer: (m) => sent.push(m),
+  };
+
+  t('OOC 规则层挂在 agent/turn-stopping，不再挂 agent/pre-step', () => {
+    assert.equal(typeof listeners['agent/turn-stopping'], 'function');
+    assert.equal(listeners['agent/pre-step'], undefined);
+  });
+
+  t('OOC 命中 → 同回合 steer 一条完整消息', () => {
+    listeners['agent/turn-stopping']({ agent, turn: 3 });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].role, 'user');
+    assert.equal(sent[0].source.kind, 'aemeath-common');
+    assert.match(sent[0].content[0].text, /人家/);
+    assert.ok(steered.has('s1:3'));
+  });
+
+  t('OOC 每回合只纠偏一次：重答后再次 turn-stopping 直接放行（不死循环）', () => {
+    listeners['agent/turn-stopping']({ agent, turn: 3 });
+    assert.equal(sent.length, 1);
+  });
+
+  t('OOC 未命中 / 开关关闭 → 不 steer', () => {
+    reply = '严谨推导：F = ma';
+    listeners['agent/turn-stopping']({ agent, turn: 4 });
+    reply = '嘤嘤嘤';
+    enabled = false;
+    listeners['agent/turn-stopping']({ agent, turn: 5 });
+    assert.equal(sent.length, 1);
+    enabled = true;
+    listeners['agent/turn-stopping']({ agent, turn: 5 });
+    assert.equal(sent.length, 2);
+  });
+
+  t('OOC 读历史抛错 → 静默放行（不能让回合失败）', () => {
+    const broken = { ...agent, session: { deriveMessages: () => { throw new Error('detached'); } } };
+    assert.doesNotThrow(() => listeners['agent/turn-stopping']({ agent: broken, turn: 6 }));
+    assert.equal(sent.length, 2);
+  });
+}
+
+{
+  // 真 apply() + 假宿主：人格槽位名、关系线索走运行时上下文（审计文档 §3.1 / §3.5）
+  const listeners = {};
+  const sections = [];
+  const contexts = [];
+  let cue = '【近期关系线索】最近有点累';
+  const agent = {
+    id: 'a1',
+    session: { header: { agentPreset: 'physicist' } },
+    ctx: {
+      tools: { restrict: () => () => {} },
+      systemPrompt: { section: (s) => sections.push(s), context: (c) => contexts.push(c) },
+      reflect: { get: (n) => (n === 'memory' ? { recallRelationshipCue: () => cue } : undefined) },
+    },
+  };
+  const host = {
+    on: (n, fn) => { (listeners[n] ??= []).push(fn); },
+    tools: { register: () => () => {} },
+    agents: { list: () => [agent], get: () => agent },
+    reflect: { get: () => undefined },
+  };
+  applyCommon(host, { defaultPreset: 'physicist', personas: { physicist: { text: '我是学霸' } }, oocRules: {}, systemApproval: false });
+
+  t('人格段用 dsh 官方槽位 deployment:persona-prefix（遮蔽全局 personaPrefix，不再两段并存）', () => {
+    const persona = sections.find((s) => s.name === 'deployment:persona-prefix');
+    assert.ok(persona, sections.map((s) => s.name).join(','));
+    assert.equal(persona.text(), '我是学霸');
+    assert.ok(!sections.some((s) => s.name === 'deployment:persona'));
+  });
+
+  t('关系线索走 systemPrompt.context（loop 负责去重、压缩后补发），不再手动 pre-step 注入', () => {
+    const rel = contexts.find((c) => c.name === 'aemeath:relationship');
+    assert.ok(rel);
+    assert.equal(rel.interpolate, false, '自由文本里的 {{ 不能让组装失败');
+    assert.equal(rel.text(), '【近期关系线索】最近有点累');
+    cue = '{{不是变量}} 心情变好了';
+    assert.equal(rel.text(), '{{不是变量}} 心情变好了', '每次组装读最新线索');
+    assert.equal(listeners['agent/pre-step'], undefined, 'common 不再挂任何 agent/pre-step');
+    assert.equal(listeners['agent/turn-stopping']?.length, 1);
+  });
+}
+
+t('shouldInjectForStep：第一步 / 回合中途有用户新输入才注入；工具循环后续步骤不注入', () => {
+  const user = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '那角动量呢？' }] };
+  const injected = { role: 'user', source: { kind: 'aemeath-memory' }, content: [{ type: 'text', text: '召回' }] };
+  assert.equal(shouldInjectForStep(1, []), true, '第一步照旧（不看有没有用户消息）');
+  assert.equal(shouldInjectForStep(3, []), false, '工具循环后续步骤');
+  assert.equal(shouldInjectForStep(3, [injected]), false, '插件注入的消息不算用户输入');
+  assert.equal(shouldInjectForStep(3, [user]), true, '用户回合中途追问（steer）');
+  assert.equal(userTextOf([user, injected]), '那角动量呢？');
+});
+
+t('installedDshVersion：报实际装的 dsh 版本（不再写死 0.2.0-rc.2）', () => {
+  assert.match(installedDshVersion(), /^\d+\.\d+\.\d+/);
+  assert.equal(readSetting({ settings: { get: () => ({ x: 1 }) } }, 'nobody-registered-this'), undefined, '0.1.1 的 ctx.settings.get 兜底已删');
+});
+
+t('toolSignal：工具调用被取消 → 请求信号立刻中止；没有取消信号时只按超时', () => {
+  const turn = new AbortController();
+  const s = toolSignal(turn.signal, 10_000);
+  assert.equal(s.aborted, false);
+  turn.abort(new Error('user stop'));
+  assert.equal(s.aborted, true);
+  assert.equal(s.reason.message, 'user stop');
+  assert.equal(toolSignal(undefined, 10_000).aborted, false);
+});
+
+t('源码里不再有绕过类型检查的裸 steer（as never 会把缺 id/source 的消息送进 loop）', () => {
+  for (const { name, src } of pluginIndexes()) {
+    assert.doesNotMatch(src, /\.steer\(\{[\s\S]{0,400}?\}\s*as never\)/, name + ' 仍有 steer({...} as never)');
+  }
+});
+
+t('没有插件把 credentials 写进 inject（headless bundle 禁用了它，写进去整个插件永不激活）', () => {
+  let seen = 0;
+  for (const { name, src } of pluginIndexes()) {
+    const m = src.match(/export const inject = (\[[^\]]*\]|\{[^}]*\})/);
+    if (!m) continue;
+    seen++;
+    assert.doesNotMatch(m[1], /'credentials'/, `${name} 的 inject 含 'credentials'：改用 common 的 resolveCredential 懒取`);
+  }
+  assert.ok(seen >= 8, '扫描到的 inject 太少');
+});
+
+// resolveCredential 是异步的，单独跑
+{
+  const saved = process.env.AEMEATH_TEST_KEY;
+  try {
+    delete process.env.AEMEATH_TEST_KEY;
+    // 服务在、有值 → 用服务的
+    const viaReflect = { reflect: { get: (n) => (n === 'credentials' ? { resolve: async (ref) => ({ value: `stored:${ref.name ?? ref.key ?? 'k'}` }) } : undefined) } };
+    assert.match(await resolveCredential(viaReflect, 'AEMEATH_TEST_KEY'), /^stored:/);
+    // 服务缺失（headless）→ 环境变量
+    process.env.AEMEATH_TEST_KEY = 'from-env';
+    assert.equal(await resolveCredential({ reflect: { get: () => undefined } }, 'AEMEATH_TEST_KEY'), 'from-env');
+    // 服务在但没存 / 抛错 → 环境变量
+    assert.equal(await resolveCredential({ credentials: { resolve: async () => undefined } }, 'AEMEATH_TEST_KEY'), 'from-env');
+    assert.equal(await resolveCredential({ credentials: { resolve: async () => { throw new Error('store locked'); } } }, 'AEMEATH_TEST_KEY'), 'from-env');
+    // 读服务本身抛（没 inject 的 cordis 属性访问）→ 不冒泡
+    const throwing = new Proxy({}, { get() { throw new Error('cannot get property without inject'); } });
+    assert.equal(await resolveCredential(throwing, 'AEMEATH_TEST_KEY'), 'from-env');
+    delete process.env.AEMEATH_TEST_KEY;
+    assert.equal(await resolveCredential({}, 'AEMEATH_TEST_KEY'), '');
+  } finally {
+    if (saved === undefined) delete process.env.AEMEATH_TEST_KEY;
+    else process.env.AEMEATH_TEST_KEY = saved;
+  }
+  passed++;
+  console.log('  ✓ resolveCredential：服务优先，缺失 / 未存 / 抛错时退回环境变量，绝不抛');
+}
 
 // fetchWithSsrfGuard 是异步的，单独跑（IP 字面量不需要 DNS，不依赖网络）
 {

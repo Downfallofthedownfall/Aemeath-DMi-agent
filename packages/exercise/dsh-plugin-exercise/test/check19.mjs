@@ -395,6 +395,98 @@ try {
       globalThis.fetch = realFetch;
     }
   });
+
+  // ───────────── 6. dsh 0.2.x agent loop 适配（docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §2.3 / §2.4） ─────────────
+  /** 装一个能截获 tools/execute 中间件的宿主，并按 dsh 执行器的方式（中间件 → 工具体）调用工具。 */
+  const makeLoopHost = async (runtime, agentsList, dirName) => {
+    const h = makeCtx({ reflect: { get: (n) => (n === 'llm' ? runtime : undefined) }, agents: { list: () => agentsList } });
+    const execListeners = [];
+    const baseOn = h.ctx.on;
+    h.ctx.on = (ev, fn) => {
+      if (ev === 'tools/execute') execListeners.push(fn);
+      return baseOn(ev, fn);
+    };
+    const dir = join(root, dirName);
+    await apply(h.ctx, { dataDir: dir, worldbookLibraryDir: wbDir, llm: { apiKey: 'test-key' } });
+    const viaLoop = (name, args, exec) => {
+      const full = { name, arguments: args, ...exec };
+      const body = () => h.tools.get(name).execute(args, full);
+      return execListeners.reduceRight((next, l) => () => l(full, next), body)();
+    };
+    const created = await h.tools.get('exercise_new_sheet').execute({ course_id: 'physik-1', title: 'x' }, {});
+    const st = new ExerciseStore({ rootDir: dir });
+    const sheet = st.readSheet('physik-1', created.data.sheet_id);
+    sheet.problems = [
+      { id: 'p01', label: 'A1', title: 'A1', text: 'Berechne F.', points: null, page: 0, has_figure: false, figure_note: '', answer: 'F = 1 N', answer_updated_at: 1, answer_edited_by: 'user', checks: [], rebuttals: [], images: [], mistakes: [], notes: '' },
+    ];
+    st.writeSheet('physik-1', sheet);
+    const checks = () => st.findProblem(st.readSheet('physik-1', created.data.sheet_id), 'p01').checks;
+    return { h, viaLoop, checkArgs: { course_id: 'physik-1', sheet_id: created.data.sheet_id, problem_id: 'p01' }, checks, execListeners };
+  };
+  /** agent：会话里记的选择（model.current）与启动时的 options 故意不同。 */
+  const mkAgent = (picked, stale) => ({
+    session: { id: `s-${picked}` },
+    options: { provider: 'deepseek', model: stale },
+    model: { current: () => ({ provider: 'deepseek', model: picked }) },
+  });
+
+  await t('批改模型：用发起调用的 agent 的 model.current()，不用 options、不用别的会话', async () => {
+    const routes = [];
+    const runtime = {
+      prepareCall: async (cfg) => {
+        routes.push(cfg.model);
+        throw new Error('stop after routing');
+      },
+      listProviders: () => [{ id: 'deepseek' }],
+    };
+    const other = mkAgent('other-session-pick', 'other-session-options');
+    const { h, viaLoop, checkArgs, execListeners } = await makeLoopHost(runtime, [other], 'data-route');
+    assert.equal(execListeners.length, 1, '应挂一个 tools/execute 中间件');
+    const mine = mkAgent('picked-in-ui', 'stale-options');
+    await viaLoop('exercise_check', checkArgs, { agent: mine, signal: new AbortController().signal });
+    assert.equal(routes.at(-1), 'picked-in-ui', 'UI 换模型走 model.select()，options 不变；也不能拿最近创建的别的会话');
+    // 不经工具管线（HTTP 桥直接触发）：没有调用上下文 → 退回 live agent，仍以 model.current() 为准
+    await h.tools.get('exercise_check').execute(checkArgs, {});
+    assert.equal(routes.at(-1), 'other-session-pick');
+  });
+
+  await t('取消：停止按钮能中止进行中的检查，且不往题集写一条假的 error 检查', async () => {
+    let sawSignal = null;
+    const runtime = {
+      prepareCall: async (_cfg, signal) => {
+        sawSignal = signal;
+        return {
+          config: {},
+          // 模拟一次很慢的推理请求：只在中止时结束
+          stream: (o) =>
+            (async function* () {
+              await new Promise((_, reject) => {
+                if (o.signal.aborted) reject(o.signal.reason);
+                o.signal.addEventListener('abort', () => reject(o.signal.reason), { once: true });
+              });
+              yield { type: 'finish' };
+            })(),
+        };
+      },
+      listProviders: () => [{ id: 'deepseek' }],
+    };
+    const { viaLoop, checkArgs, checks } = await makeLoopHost(runtime, [], 'data-cancel');
+    const before = checks().length;
+    const turn = new AbortController();
+    const running = viaLoop('exercise_check', checkArgs, { agent: mkAgent('m', 'm'), signal: turn.signal });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(sawSignal, '请求已经发出');
+    turn.abort(new Error('user stop'));
+    const outcome = await Promise.race([
+      running.then(
+        () => 'resolved',
+        (e) => `rejected:${e?.message}`,
+      ),
+      new Promise((r) => setTimeout(() => r('still-running'), 2000)),
+    ]);
+    assert.equal(outcome, 'rejected:user stop', 'dsh 中止后会等工具结算：工具必须跟着 signal 立刻结束');
+    assert.equal(checks().length, before, '取消不是「LLM 失败」，不能记成一条 verdict=error 的检查');
+  });
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

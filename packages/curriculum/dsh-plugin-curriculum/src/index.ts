@@ -118,6 +118,7 @@ export async function apply(ctx: Context, config: CurriculumConfig): Promise<voi
   ctx.tools.register(
     defineTool({
       name: 'curriculum_query',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '查询汉堡物理系课程大纲（Modulhandbuch）：模块详情、前置条件、学分、内容。输入模块代码（如 PHY-E1 / MATH1）或主题关键词（德语/中文均可）。',
       parameters: {

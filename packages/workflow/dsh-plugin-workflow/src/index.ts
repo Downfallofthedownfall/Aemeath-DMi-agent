@@ -22,7 +22,7 @@ import { promisify } from 'node:util';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { resolvePresetCompat, registerVolatileSettings } from '@aemeath/dsh-plugin-common';
+import { resolvePresetCompat, registerVolatileSettings, shouldInjectForStep } from '@aemeath/dsh-plugin-common';
 import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type {} from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-settings';
@@ -136,6 +136,7 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
   ctx.tools.register(
     defineTool({
       name: 'compute_verify',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '用 SymPy 验证代数表达式与声称的解（回代检查，rtol 1e-6）。用于解题工作流中每步计算的自检：传入表达式与声称的解，返回 verified/solutions/checked。',
       parameters: {
@@ -147,7 +148,7 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
         schema: { type: 'json' },
         render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
       },
-      execute: async (args: { expression: string; claimed: string; variable?: string }) => {
+      execute: async (args: { expression: string; claimed: string; variable?: string }, exec) => {
         // 第三关：输入钳制（防 LLM 被诱导提交超长/超大指数表达式 → sympify 大整数计算炸弹）
         const MAX_EXPR_LEN = 300;
         if (args.expression.length > MAX_EXPR_LEN || args.claimed.length > MAX_EXPR_LEN) {
@@ -168,6 +169,8 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
             encoding: 'utf-8',
             timeout: 10_000,
             maxBuffer: PY_MAX_BUFFER,
+            // 用户停止回合 → 立刻杀掉子进程（dsh 0.2.x 会等已启动的工具结算，见审计文档 §2.3）
+            signal: exec?.signal,
           });
           const parsed = JSON.parse(stdout) as { verified?: boolean; solutions?: string[]; checked?: Array<{ claimed: string; ok: boolean; residual: number | null }>; error?: string };
           return {
@@ -190,6 +193,7 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
     ctx.tools.register(
       defineTool({
         name: 'check_dimensions',
+        isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
         description:
           '量纲检查：核对单位组合的量纲一致性，可选与期望量纲比对。表达式只允许单位/数值组合（kg m s A K mol 及派生 N J W Pa Hz C V Ω F H T Wb），未知符号无法判定。',
         parameters: {
@@ -200,7 +204,7 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
           schema: { type: 'json' },
           render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
         },
-        execute: async (args: { expression: string; expected?: string }) => {
+        execute: async (args: { expression: string; expected?: string }, exec) => {
           const MAX_EXPR_LEN = 300;
           if (args.expression.length > MAX_EXPR_LEN || (args.expected?.length ?? 0) > MAX_EXPR_LEN) {
             return { ok: false, error: `表达式过长（≤${MAX_EXPR_LEN} 字符），已拒绝检查` };
@@ -208,7 +212,7 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
           try {
             const argv = ['-c', DIMENSION_SCRIPT, args.expression];
             if (args.expected) argv.push(args.expected);
-            const { stdout } = await runPython('python', argv, { encoding: 'utf-8', timeout: 10_000, maxBuffer: PY_MAX_BUFFER });
+            const { stdout } = await runPython('python', argv, { encoding: 'utf-8', timeout: 10_000, maxBuffer: PY_MAX_BUFFER, signal: exec?.signal });
             return JSON.parse(stdout); // any → JsonValue
           } catch (e) {
             const msg = (e as Error & { stdout?: string | Buffer }).stdout?.toString() ?? (e as Error).message;
@@ -248,6 +252,7 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
     ctx.tools.register(
       defineTool({
         name: 'plan_status',
+        isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
         description: '读取 scratch 中已落的解题计划步骤（核对计划是否完整）。',
         parameters: {},
         output: {
@@ -272,11 +277,12 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
 
     if (!runtime.enabled) return decision;
 
-    // 只在本轮第一步注入（与 memory/worldbook/retriever 对齐，防多 step 上下文线性膨胀）
-    if (payload.step !== 1) return decision;
+    // 新回合：验证预算清零（预算按回合计，回合中途追问不清零）
+    if (payload.step === 1) verifyCounts.delete(payload.agent.session.id);
 
-    // 新回合：验证预算清零
-    verifyCounts.delete(payload.agent.session.id);
+    // 只在本轮第一步、或回合中途有用户新输入时注入（与 memory/worldbook/retriever 对齐，
+    // 防工具循环多 step 上下文线性膨胀；见 common 的 shouldInjectForStep）
+    if (!shouldInjectForStep(payload.step, decision.messages)) return decision;
 
     const preset = resolvePresetCompat(ctx, payload.agent.session) ?? defaultPreset;
     if (preset !== 'physicist') return decision;
@@ -387,52 +393,13 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
 
   // 爱弥斯隐藏解题工具：统一在 common 插件做（AEMEATH_HIDDEN_TOOLS，含空白会话改选角色的情况）
 
-  // ---- presentAs('ptc')（v2，config 门控默认关） ----
-  // DSH 0.2.0：呈现模式由 'code' 改名为 'ptc'（native | ptc | both），且
-  // presentAs 现在返回一个「恢复部署默认」的 disposer，须交给 ctx.effect 释放。
-  //
-  // dsh 0.2.1-rc.3 起 `ctx.tools.presentAs` 被移除：执行方式改由 executor 插件决定
-  // （`@deepseek-ai/dsh-tool-executor-native` / `-ptc`），按 preset 选择要在 profile 里
-  // 给 physicist preset 挂 `tool-executor-ptc`（或已 deprecated 的 dsh-agent-tool-presentation 行）。
-  // 运行时已没有"给单个 agent 切换呈现模式"的 API —— 这里保留老版本的行为，
-  // 新版本上只明确告诉用户去 profile 里配，而不是悄悄失效。
+  // ---- codeMode（PTC 呈现）：dsh 0.2.1-rc.3 起由 profile 决定，这里不再有运行时开关 ----
+  // 早先 codeMode=true 时给 physicist agent 调 ctx.tools.presentAs('ptc')。这个 API 在 0.2.1-rc.3
+  // 被移除：执行方式改由 executor 插件决定（@deepseek-ai/dsh-tool-executor-native / -ptc），
+  // 要让 physicist 走 PTC，在 profile 的 physicist preset 的 plugins 里挂 tool-executor-ptc。
+  // 项目已钉在 0.2.2，兼容老版本的 presentAs 分支随之删除；字段保留只为老 profile 不报未知配置。
+  // 见 docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §4.2。
   if (codeMode) {
-    let warnedNoPresentAs = false;
-    const applyCodeMode = (agent: { id: string; ctx: Context; session: { header?: unknown } }): void => {
-      const preset = resolvePresetCompat(ctx, agent.session) ?? defaultPreset;
-      if (preset !== 'physicist') return;
-      // tools 服务可能还没就绪（agent.ctx.tools 为 undefined）：按"没有 presentAs"处理，别从 agent 钩子里抛
-      let tools: { presentAs?: (mode: 'native' | 'ptc') => () => void } | undefined;
-      try {
-        tools = agent.ctx.tools as unknown as typeof tools;
-      } catch {
-        tools = undefined;
-      }
-      if (!tools || typeof tools.presentAs !== 'function') {
-        if (!warnedNoPresentAs) {
-          warnedNoPresentAs = true;
-          warn(
-            'codeMode：当前 dsh 已没有 tools.presentAs（0.2.1-rc.3 起改由 executor 插件决定）。' +
-              '要让 physicist 走 PTC，请在 profile 的 physicist preset 里挂 tool-executor-ptc；本开关在此版本上不生效。',
-          );
-        }
-        return;
-      }
-      try {
-        const restore = tools.presentAs('ptc');
-        agent.ctx.effect(() => restore);
-        log(`preset=${preset}（${agent.id}）已启用 ptc 呈现模式`);
-      } catch (e) {
-        warn(`codeMode 需要 ptcRuntime 与 SDK renderer，当前不可用: ${(e as Error).message}`);
-      }
-    };
-    for (const agent of ctx.agents.list()) applyCodeMode(agent);
-    ctx.on('agent/created', ({ agent }) => {
-      applyCodeMode(agent);
-      return undefined;
-      });
-    log('codeMode 已启用（physicist 走 PTC：老版本用 presentAs，dsh 0.2.1-rc.3+ 需在 profile 的 physicist preset 挂 tool-executor-ptc）');
-  } else {
-    log('codeMode 默认关闭（要让 physicist 走 PTC：在 profile 的 physicist preset 挂 tool-executor-ptc）');
+    warn('codeMode=true 在当前 dsh 上不生效：要让 physicist 走 PTC，请在 profile 的 physicist preset 里挂 tool-executor-ptc。');
   }
 }

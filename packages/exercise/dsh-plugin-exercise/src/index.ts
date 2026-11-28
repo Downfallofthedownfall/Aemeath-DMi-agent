@@ -27,9 +27,8 @@ import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, rmSync
 import type { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import { credentialRef } from '@deepseek-ai/dsh-credentials';
 import { BlockAssembler } from '@deepseek-ai/dsh-llm';
-import { registerVolatileSettings, rejectUnauthenticated } from '@aemeath/dsh-plugin-common';
+import { registerVolatileSettings, rejectUnauthenticated, resolveCredential } from '@aemeath/dsh-plugin-common';
 import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type {} from '@deepseek-ai/dsh-settings';
 import type {} from '@deepseek-ai/dsh-credentials';
@@ -128,7 +127,8 @@ import {
 
 export const name = 'aemeath-exercise';
 // webServer 可选：headless profile 里没有它，故用 reflect.get 惰性取（见 HTTP 桥）。
-export const inject = ['tools', 'settings', 'credentials'];
+// 不含 'credentials'：headless bundle 禁用了它，写进来整个插件就不激活（见 common 的 resolveCredential）。
+export const inject = ['tools', 'settings'];
 
 const PROFILE_NAME = process.env.DSH_PROFILE || 'unknown';
 
@@ -401,15 +401,62 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
     }
   };
 
-  /** 解析「主模型」路由：显式覆盖 → 最近 live agent → provider 默认。 */
+  // ============================================================
+  // 工具调用上下文（下面 tools/execute 中间件按调用设置，只包 exercise_* 自己的工具）
+  //
+  //  · signal —— 用户点停止 / 回合被取消。dsh 0.2.x 中止后仍会**等已启动的工具结算**
+  //    （dsh-tools batch.ts），工具不转发 signal 的话，检查（180s，空文本还会放大预算重试）
+  //    期间停止按钮就一直转。
+  //  · agent  —— 发起这次调用的 agent：模型路由读它的 `model.current()`。
+  //
+  // 用 AsyncLocalStorage 而不是给 askLlm / askVision 加参数：checker / ask / 分块等十几处
+  // 调用点不用动。HTTP 桥（界面按钮直接触发检查）不经工具管线，没有这层上下文，行为不变。
+  // 见 docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §2.3 / §2.4。
+  // ============================================================
+  type ModelChoice = { provider?: string; model?: string };
+  type AgentLike = { options?: ModelChoice; model?: { current?: () => ModelChoice | undefined } };
+  type ToolCallScope = { signal?: AbortSignal; agent?: AgentLike };
+  const toolScope = new AsyncLocalStorage<ToolCallScope>();
+  /** 本次 LLM 请求的中止信号：工具调用的取消 ∪ 单次超时。 */
+  const callSignal = (timeoutMs: number): AbortSignal => {
+    const cancel = toolScope.getStore()?.signal;
+    const deadline = AbortSignal.timeout(timeoutMs);
+    return cancel ? AbortSignal.any([cancel, deadline]) : deadline;
+  };
+  /**
+   * 用户取消时把取消原样抛出去。
+   * ⚠️ 不能像普通失败那样返回 null：checkProblem 会把 null 当「LLM 不可用」，
+   *   往题集里写一条 verdict=error 的检查记录 —— 点一下停止就多一条假的「检查失败」。
+   */
+  const rethrowIfCancelled = (): void => {
+    toolScope.getStore()?.signal?.throwIfAborted();
+  };
+  /** agent 当前的模型选择：会话里记录的选择（model.current()）优先，没有再看 options。 */
+  const choiceOf = (agent: AgentLike | undefined): { provider: string; model: string } | null => {
+    let sel: ModelChoice | undefined;
+    try {
+      sel = agent?.model?.current?.();
+    } catch {
+      sel = undefined;
+    }
+    const o = sel?.provider && sel?.model ? sel : agent?.options;
+    return o?.provider && o?.model ? { provider: o.provider, model: o.model } : null;
+  };
+
+  /** 解析「主模型」路由：显式覆盖 → 本次工具调用的 agent → 最近 live agent → provider 默认。 */
   const resolveLlmRoute = async (): Promise<{ provider: string; model: string } | null> => {
     if (llm.provider && llm.model) return { provider: llm.provider, model: llm.model };
-    // ① 主模型：UI 里当前选中的那条（最近创建的 agent 的 options）
+    // ① 主模型：UI 里当前选中的那条。
+    //    ⚠️ dsh 0.2.1-alpha.4 起 UI 换模型走 agent.model.select()，记在会话里；agent.options 只是
+    //    「会话还没记录选择」时的兜底，不随 UI 变。早先只读 options，换了模型检查还用旧的。
+    //    优先用发起这次工具调用的 agent（最近创建的 agent 可能是别的会话）。
+    const own = choiceOf(toolScope.getStore()?.agent);
+    if (own) return own;
     try {
-      const agents = (ctx as unknown as { agents?: { list?: () => Array<{ options?: { provider?: string; model?: string } }> } }).agents?.list?.() ?? [];
+      const agents = (ctx as unknown as { agents?: { list?: () => AgentLike[] } }).agents?.list?.() ?? [];
       for (let i = agents.length - 1; i >= 0; i--) {
-        const o = agents[i]?.options;
-        if (o?.provider && o?.model) return { provider: o.provider, model: o.model };
+        const choice = choiceOf(agents[i]);
+        if (choice) return choice;
       }
     } catch {
       /* 没有 agents 服务（headless/独立 profile 刚启动）→ 继续兜底 */
@@ -435,15 +482,8 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
     }
   };
 
-  const resolveLlmKey = async (): Promise<string> => {
-    if (llm.apiKey) return llm.apiKey;
-    try {
-      const resolved = await ctx.credentials?.resolve(credentialRef('DEEPSEEK_API_KEY'));
-      return resolved?.value ?? process.env.DEEPSEEK_API_KEY ?? '';
-    } catch {
-      return process.env.DEEPSEEK_API_KEY ?? '';
-    }
-  };
+  // 凭据服务懒取 + 环境变量兜底（不写进 inject：headless 没有它，见 common 的 resolveCredential）
+  const resolveLlmKey = async (): Promise<string> => llm.apiKey || (await resolveCredential(ctx, 'DEEPSEEK_API_KEY'));
 
   /**
    * "谁批的 / 推理开没开"的记录（界面显示，也方便排查）。
@@ -503,7 +543,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
     const route = opts.route ?? (await resolveLlmRoute());
     if (!route) return null;
     noteLlm(`dsh:${route.provider}/${route.model}`, opts.noReasoning ? 'off' : (opts.reasoning ?? 'high'));
-    const deadline = AbortSignal.timeout(opts.timeoutMs ?? LLM_TIMEOUT_MS_LOCAL);
+    const deadline = callSignal(opts.timeoutMs ?? LLM_TIMEOUT_MS_LOCAL);
     const request = async (noReasoning: boolean): Promise<string | null> => {
       const call = await prepareCall(
         {
@@ -566,6 +606,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
       if (text) log(`LLM（全局 dsh）：${route.provider}/${route.model} ← ${opts.purpose}`);
       return text;
     } catch (e) {
+      rethrowIfCancelled();
       const msg = (e as Error).message;
       // 'off' 是 DeepSeek adapter 的取值；别的 provider 可能没有这个档位 →
       // 去掉 reasoningEffort 再试一次，而不是整条通道失败。
@@ -576,6 +617,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
           if (text) log(`LLM（全局 dsh）：${route.provider}/${route.model} ← ${opts.purpose}（无 reasoning 开关）`);
           return text;
         } catch (e2) {
+          rethrowIfCancelled();
           warn(`全局 LLM 调用失败（${route.provider}/${route.model}）：${(e2 as Error).message}`);
           return null;
         }
@@ -630,7 +672,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
           // 与多模态通道同一套写法：要推理就给强度，不要就显式关（否则推理吃光 max_tokens）
           ...(wantReasoning ? { reasoning_effort: wantReasoning } : { thinking: { type: 'disabled' } }),
         }),
-        signal: AbortSignal.timeout(opts.timeoutMs ?? LLM_TIMEOUT_MS_LOCAL),
+        signal: callSignal(opts.timeoutMs ?? LLM_TIMEOUT_MS_LOCAL),
       });
       if (!resp.ok) throw new Error(`LLM HTTP ${resp.status}`);
       const data = (await resp.json()) as {
@@ -653,6 +695,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
       }
       return content;
     } catch (e) {
+      rethrowIfCancelled();
       warn(`LLM 直连失败（${opts.purpose}）: ${(e as Error).message}`);
       return null;
     }
@@ -699,7 +742,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(opts.timeoutMs ?? LLM_TIMEOUT_MS_LOCAL),
+        signal: callSignal(opts.timeoutMs ?? LLM_TIMEOUT_MS_LOCAL),
       });
     };
     const read = async (resp: Response): Promise<{ text: string; finish: string; reasoningChars: number; usage: unknown } | null> => {
@@ -725,6 +768,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
       // 实际被接受的模型：下面放大预算重试时要沿用它，不能又回到被拒的那个
       let usedModel = model;
       let resp = await call(model, withReasoning).catch(() => null);
+      rethrowIfCancelled(); // 上一行把取消也吞成了 null
       if (resp && (resp.status === 400 || resp.status === 404)) {
         // 模型 id 不被接受（不同 provider 目录的命名不同）→ 退回经典 id 再试一次
         const alt = 'deepseek-v4-flash';
@@ -760,10 +804,19 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
       }
       return got.text;
     } catch (e) {
+      rethrowIfCancelled();
       warn(`多模态调用失败（${opts.purpose}）：${(e as Error).message}`);
       return null;
     }
   };
+  // 给 exercise_* 工具的执行体套上调用上下文（toolScope）：askLlm / askVision 由此拿到
+  // 本次调用的取消信号与发起 agent。AsyncLocalStorage 随 next() 的异步链传进工具 execute。
+  ctx.on('tools/execute', (exec, next) =>
+    exec.name.startsWith('exercise_')
+      ? toolScope.run({ signal: exec.signal, agent: exec.agent as AgentLike | undefined }, next)
+      : next(),
+  );
+
   // 启动自检：连上了全局 LLM 运行时没有（只打日志，不影响功能）
   void (async () => {
     const rt = llmRuntime();
@@ -3070,6 +3123,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
   registerTool(
     defineTool({
       name: 'exercise_list',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '列出全部 Übungsblatt（习题套）与进度。用户说"我的作业/Übungen/这周的题"时先调它。' +
         '返回每套的编号、题数、已答/已检查数、截止日剩余天数、是否已生成提交包。',
@@ -3119,6 +3173,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
   registerTool(
     defineTool({
       name: 'exercise_open',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '打开一套题：返回题号、题干、是否有答案、检查状态。用于"看看我写到哪了"。' +
         '要看某题完整题干与答案，用 exercise_problem。',
@@ -3160,6 +3215,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
   registerTool(
     defineTool({
       name: 'exercise_problem',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '读一道题的完整内容（题干 + 用户当前答案 + 最近一次检查结论）。' +
         '在帮用户解题/批改之前必须先读它，不要凭空猜题目。',
@@ -3292,6 +3348,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
   registerTool(
     defineTool({
       name: 'exercise_lessons',
+      isConcurrencySafe: (args: { op?: string }) => args?.op === 'list', // 只有 op=list 是只读；add/update/delete 仍独占
       description:
         '读/写某套题的"经验"条目（这题教会我什么）。op=list 读；op=add 加；op=update/delete 改删。' +
         '经验会经 exercise_sync_worldbook 沉淀进 worldbook。',
@@ -3371,6 +3428,7 @@ export async function apply(ctx: Context, config: ExerciseConfig): Promise<void>
   registerTool(
     defineTool({
       name: 'exercise_progress',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description:
         '查看学习进度摘要（就是每开一套新题时自动附上的那段）：上次做到哪、累计题量、错题本未掌握项、课堂进度。',
       parameters: {

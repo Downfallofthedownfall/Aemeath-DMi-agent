@@ -16,7 +16,7 @@ import { Service, type Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { resolveRole, registerVolatileSettings } from '@aemeath/dsh-plugin-common';
+import { resolveRole, registerVolatileSettings, shouldInjectForStep } from '@aemeath/dsh-plugin-common';
 import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type {} from '@deepseek-ai/dsh-settings';
 import { matchWorldbook, hitSummary, type WorldbookEntry } from './match.js';
@@ -199,10 +199,11 @@ export function apply(ctx: Context, config: WorldbookConfig): void {
 
     if (!runtime.enabled) return decision;
 
-    // 只在本轮第一步注入（与 memory/workflow/retriever 对齐）：dsh-agent-loop 会把每次
-    // pre-step 注入的消息 append 进会话历史并被后续每个 step 的 LLM 请求整体包含，
-    // 若每个 step 都注入同一份 catalog，多 step 解题流程上下文会随 step 数线性膨胀。
-    if (payload.step !== 1) return decision;
+    // 只在本轮第一步、或回合中途有用户新输入时注入（与 memory/workflow/retriever 对齐）：
+    // dsh-agent-loop 会把每次 pre-step 注入的消息 append 进会话历史并被后续每个 step 的
+    // LLM 请求整体包含，若工具循环的每个 step 都注入同一份 catalog，上下文会随 step 数
+    // 线性膨胀。见 common 的 shouldInjectForStep。
+    if (!shouldInjectForStep(payload.step, decision.messages)) return decision;
 
     // 会话 → 全局默认 → 配置（全局默认排前面会短路会话级，见 common 的 resolveRole）
     const preset = resolveRole(ctx, payload.agent.session, config.defaultPreset);
@@ -228,6 +229,7 @@ export function apply(ctx: Context, config: WorldbookConfig): void {
   ctx.tools.register(
     defineTool({
       name: 'retrieve_worldbook',
+      isConcurrencySafe: () => true, // 只读：可与同批其它只读调用并行（dsh 0.2.x 默认独占串行；审计文档 §3.4）
       description: '从 Worldbook 知识库检索知识条目（只查当前角色自己的知识馆），返回带来源与可验证标记的条目列表与注入文本。',
       parameters: {
         query: { type: 'string', required: true, description: '检索词（中文/英文/德文均可）' },

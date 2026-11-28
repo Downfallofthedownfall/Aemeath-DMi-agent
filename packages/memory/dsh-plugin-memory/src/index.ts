@@ -28,8 +28,7 @@ import z from '@deepseek-ai/schemastery';
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain';
 import type { KvTable } from '@deepseek-ai/dsh-storage-domain';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { resolvePresetCompat, registerVolatileSettings } from '@aemeath/dsh-plugin-common';
-import { credentialRef } from '@deepseek-ai/dsh-credentials';
+import { resolvePresetCompat, registerVolatileSettings, shouldInjectForStep, resolveCredential } from '@aemeath/dsh-plugin-common';
 import type {} from '@deepseek-ai/cordis-plugin-loader';
 import type {} from '@deepseek-ai/dsh-settings';
 import type {} from '@deepseek-ai/dsh-agent';
@@ -68,7 +67,8 @@ import {
 } from './limits.js';
 
 export const name = 'aemeath-memory';
-export const inject = ['storageDomain', 'commands', 'credentials', 'settings'];
+// 不含 'credentials'：headless bundle 禁用了它，写进来整个插件就不激活（见 common 的 resolveCredential）。
+export const inject = ['storageDomain', 'commands', 'settings'];
 
 // ===== 配置 =====
 export const Config = z.object({
@@ -273,6 +273,8 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
   log(`存储域 aemeath_memory 已打开（memories=${memories.size} 条历史记录, knowledge=${knowledge.size} 条知识, L1 缓冲=${l1.size} 会话, L1 容量=${l1Capacity} 阈值=${l1Threshold} token预算=${l1MaxTokens} minBatch=${llmMinBatch}）`);
 
   const auditWrite = async (action: string, memoryId: string | undefined, detail: string): Promise<void> => {
+    // 存储域已关（进程退出中）：审计写不进去了，安静跳过（headless 一次性运行每次都会撞上）
+    if (domainClosed) return;
     try {
       // 第三关：audit 记录 key 与记录内 id 用同一个 UUID（原实现两次 randomUUID 不一致）
       const id = randomUUID();
@@ -731,6 +733,13 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
       await summarizeL1(sid, false, true);
     }
 
+    // L1 攒批总结：攒够 minBatch 就卸载（不足时 summarizeL1 立即返回；80% 容量 / token 预算的
+    // 硬触发仍在 bufferL1 里）。
+    // ⚠️ 这一步原来挂在 session/flush 上。dsh 0.2.x 的 flush 是 checkpoint policy 在**每次模型请求、
+    //   每次顶层工具调用、每个 pre-step 之前都要等它跑完**的持久化检查点 —— 在那里 await 一次 LLM
+    //   总结，用户的下一次请求就得先等总结结束。processTurn 是 turn/end 后的后台任务，放这里不挡 loop。
+    if (memoryService.l1Count(sid) > 0) await summarizeL1(sid);
+
     // T3 空闲整合：每轮结束重置空闲计时器（静默 idleMinutes 后跑一次 autoDream）
     armIdleConsolidation();
   };
@@ -917,6 +926,8 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
    */
   const summarizeL1 = async (sid: string, forceByTokens = false, force = false): Promise<void> => {
     if (summarizing.has(sid)) return;
+    // 存储域已关（进程退出中）：L1 轮次早已落盘，留给下次启动的 bootSummarize，别在这里报「失败」
+    if (domainClosed) return;
     const turns = memoryService.l1Turns(sid);
     if (!turns.length) return;
     summarizing.add(sid);
@@ -974,6 +985,11 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
       log(`L1 总结卸载完成（${shortId(sid)}）：${turns.length} 轮 → ${memoriesOut.length} 记忆 + ${knowledgeOut.length} 知识（${viaLlm ? 'LLM' : '规则兜底'}）`);
       await memoryService.l1Remove(sid, turns);
     } catch (e) {
+      if (domainClosed) {
+        // 总结跑到一半进程退出（headless 一次性运行的常态）：没写完的轮次还在 L1，下次启动接着总结
+        log(`L1 总结中止（${shortId(sid)}）：存储域已关闭，未完成的轮次留给下次启动`);
+        return;
+      }
       await auditWrite('l1_error', undefined, `L1 总结失败: ${(e as Error).message}`);
       warn(`L1 总结失败（${shortId(sid)}）: ${(e as Error).message}`);
     } finally {
@@ -1007,15 +1023,8 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
     }
   };
 
-  const resolveLlmKey = async (): Promise<string> => {
-    if (llm.apiKey) return llm.apiKey;
-    try {
-      const resolved = await ctx.credentials?.resolve(credentialRef('DEEPSEEK_API_KEY'));
-      return resolved?.value ?? '';
-    } catch {
-      return '';
-    }
-  };
+  // 凭据服务懒取（不写进 inject：headless 没有它，见 common 的 resolveCredential）
+  const resolveLlmKey = async (): Promise<string> => llm.apiKey || (await resolveCredential(ctx, 'DEEPSEEK_API_KEY'));
 
   /** 调总结层 LLM，返回 {memories, knowledge}；失败/解析失败返回 null（走规则兜底）。 */
   const callSummarizeLlm = async (prompt: string, apiKey: string): Promise<{ memories: L1MemoryCandidate[]; knowledge: L1KnowledgeCandidate[] } | null> => {
@@ -1201,11 +1210,11 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
     const preset = resolvePresetCompat(ctx, payload.agent.session) ?? config.defaultPreset;
     if (!preset) return decision;
 
-    // 第三关：召回注入只在每轮第一步（step===1）执行。dsh-agent-loop 会把每次
-    // pre-step 注入的消息 append 进会话历史，并被后续每个 step 的 LLM 请求整体
-    // 包含——若每个 step 都注入同一份召回块，多 step 解题流程（compute_verify
-    // 等工具循环）上下文会随 step 数线性膨胀。
-    if (payload.step !== 1) return decision;
+    // 第三关：召回注入只在每轮第一步、或用户回合中途追问（steer）带来新输入时执行。
+    // dsh-agent-loop 会把每次 pre-step 注入的消息 append 进会话历史，并被后续每个 step
+    // 的 LLM 请求整体包含——若工具循环的每个 step 都注入同一份召回块，多 step 解题流程
+    // （compute_verify 等）上下文会随 step 数线性膨胀。见 common 的 shouldInjectForStep。
+    if (!shouldInjectForStep(payload.step, decision.messages)) return decision;
 
     const now = Date.now();
     let query = '';
@@ -1264,17 +1273,13 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
   });
   log('记忆召回注入已挂载（agent/pre-step）');
 
-  // ---- session/flush：L1 缓冲总结卸载 ----
-  // 2026-08-17 修复：dsh 的 session/flush 是"每请求持久化检查点"，回合进行中会触发多次；
-  // 原实现在这里 turnBuffer.delete(sid) + clearScratch(sid) 会把进行中的轮次直接清掉
-  // （user/message 已缓冲 → flush 清空 → assistant/message 找不到 → 记忆永不保存）。
-  // flush 只做 L1 总结卸载（minBatch/80% 守卫，幂等）；真正的会话级残留清理移到 session/disposed。
-  ctx.on('session/flush', async (session) => {
-    const sid = session.id;
-    if (memoryService.l1Count(sid) > 0) {
-      log(`session/flush：${shortId(sid)} 有 ${memoryService.l1Count(sid)} 轮 L1 缓冲，触发总结卸载`);
-      await summarizeL1(sid);
-    }
+  // ---- session/flush：只重置空闲计时，绝不做慢活 ----
+  // dsh 0.2.x 的 session/flush 是被等待的持久化检查点（dsh-session-checkpoint-policy：每次模型请求、
+  // 每次顶层工具调用、每个 agent/pre-step 之前都 `await ctx.sessions.flush()`），回合进行中会触发多次。
+  //   · 2026-08-17：在这里清 turnBuffer / scratch 会把进行中的轮次清掉 → 已移到 session/disposed。
+  //   · 2026-11-28：在这里 await L1 总结（一次 LLM 调用）会卡住用户的下一次请求 → 已移到 processTurn
+  //     （turn/end 后台任务）。见 docs/DSH_0.2.2_AGENT_LOOP_AUDIT.md §2.2。
+  ctx.on('session/flush', () => {
     // T3：会话落盘检查点也重置空闲计时（空闲判定以"最后活动"为准）
     armIdleConsolidation();
   });
@@ -1291,7 +1296,7 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
       void summarizeL1(session.id, false, true).catch((e) => warn(`L1 会话结束总结失败: ${(e as Error).message}`));
     }
   });
-  log('session/flush 已接入（L1 缓冲总结卸载）；session/disposed 已接入（强制总结 + 残留清理）');
+  log('L1 攒批总结挂在 turn/end 后台（不占 session/flush 检查点）；session/disposed 已接入（强制总结 + 残留清理）');
 
   // ---- 启动：把上次遗留的 L1 缓冲交给总结层 ----
   // ⚠️ 早先这里每次启动都走规则兜底：规则拿不准的轮次（也就是大多数）直接丢弃，
