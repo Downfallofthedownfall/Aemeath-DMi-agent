@@ -371,34 +371,163 @@ t('markOncePerTurn：同 key 只登记一次，超上限淘汰最旧', () => {
   });
 }
 
+// LLM 判定层：和规则层一起挂在 turn-stopping，判本回合最终回答（异步，单独跑）
+{
+  const listeners = {};
+  const ctx = { on: (name, fn) => { listeners[name] = fn; } };
+  let reply = '我来给你推导一下';
+  let verdict = { reason: '语气不像学霸' };
+  let judgeOn = true;
+  const calls = [];
+  const steered = new Map();
+  installOocRules(ctx, {
+    enabled: () => true,
+    rulesFor: () => ({ preset: 'physicist', forbidPatterns: ['人家'] }),
+    steered,
+    judge: {
+      enabled: () => judgeOn,
+      check: async (input) => {
+        calls.push(input);
+        return typeof verdict === 'function' ? verdict(input) : verdict;
+      },
+    },
+  });
+  const sent = [];
+  const agent = {
+    id: 's1',
+    session: { deriveMessages: () => [{ role: 'assistant', content: [{ type: 'text', text: reply }] }] },
+    steer: (m) => sent.push(m),
+  };
+  const stop = (turn, signal = new AbortController().signal) => listeners['agent/turn-stopping']({ agent, turn, signal });
+
+  // ① 规则层没命中 → 判定层判同一条最终回答，越界就在回合关闭前同回合 steer
+  await stop(1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].reply, '我来给你推导一下');
+  assert.equal(calls[0].preset, 'physicist');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].source.summary, 'OOC 纠偏（LLM 判定）');
+  assert.ok(steered.has('s1:1'));
+
+  // ② 重答后再进 turn-stopping：本回合已纠偏 → 不再判（不扣费）、不再 steer
+  await stop(1);
+  assert.equal(calls.length, 1);
+  assert.equal(sent.length, 1);
+
+  // ③ 规则层命中 → 规则层纠偏，判定层不调用
+  reply = '人家算好啦';
+  await stop(2);
+  assert.equal(calls.length, 1);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].source.summary, /OOC 纠偏：人家/);
+
+  // ④ 判定期间用户点了停止 → 不 steer（否则会变成下一回合的输入）
+  reply = '我来给你推导一下';
+  const ctl = new AbortController();
+  verdict = (input) => {
+    ctl.abort({ kind: 'user' });
+    assert.equal(input.signal.aborted, true, '判定拿到的是回合的中止信号');
+    return { reason: '越界' };
+  };
+  await stop(3, ctl.signal);
+  assert.equal(sent.length, 2);
+
+  // ⑤ 判不越界 / 判定抛错 → 放行；同一回合别的原因再进 turn-stopping 也不重复判
+  verdict = null;
+  await stop(4);
+  await stop(4);
+  assert.equal(calls.length, 3, '回合 1、3 各判一次，回合 4 进了两次 turn-stopping 也只判一次');
+  verdict = () => { throw new Error('network'); };
+  await stop(5);
+  assert.equal(sent.length, 2);
+  assert.equal(calls.length, 4);
+
+  // ⑥ 判定层开关关闭 → 不调用
+  judgeOn = false;
+  verdict = { reason: '越界' };
+  await stop(6);
+  assert.equal(sent.length, 2);
+  assert.equal(calls.length, 4);
+  passed++;
+  console.log('  ✓ OOC LLM 判定层：turn-stopping 里判最终回答、同回合重答；停止 / 已纠偏 / 判过 / 关闭时不再 steer');
+}
+
 {
   // 真 apply() + 假宿主：人格槽位名、关系线索走运行时上下文（审计文档 §3.1 / §3.5）
   const listeners = {};
-  const sections = [];
-  const contexts = [];
   let cue = '【近期关系线索】最近有点累';
-  const agent = {
-    id: 'a1',
-    session: { header: { agentPreset: 'physicist' } },
-    ctx: {
-      tools: { restrict: () => () => {} },
-      systemPrompt: { section: (s) => sections.push(s), context: (c) => contexts.push(c) },
-      reflect: { get: (n) => (n === 'memory' ? { recallRelationshipCue: () => cue } : undefined) },
-    },
+  /** 一个假 agent：section() 像 dsh 一样返回撤销函数；agentPreset 可改（模拟会话改选预设）。 */
+  const makeAgent = (id, preset) => {
+    const a = {
+      id,
+      sections: [],
+      contexts: [],
+      session: { header: { agentPreset: preset } },
+      ctx: {
+        tools: { restrict: () => () => {} },
+        systemPrompt: {
+          section: (s) => {
+            a.sections.push(s);
+            return () => a.sections.splice(a.sections.indexOf(s), 1);
+          },
+          context: (c) => a.contexts.push(c),
+        },
+        reflect: { get: (n) => (n === 'memory' ? { recallRelationshipCue: () => cue } : undefined) },
+      },
+    };
+    return a;
   };
+  const agent = makeAgent('a1', 'physicist');
+  // web-app 自带的 standard 预设：人格来自预设里的 dsh-persona 行（预设作用域），config.personas 里没有它
+  const coder = makeAgent('a2', 'standard');
+  const byId = { a1: agent, a2: coder };
+  const sections = agent.sections;
+  const contexts = agent.contexts;
   const host = {
     on: (n, fn) => { (listeners[n] ??= []).push(fn); },
     tools: { register: () => () => {} },
-    agents: { list: () => [agent], get: () => agent },
+    agents: { list: () => [agent, coder], get: (id) => byId[id] },
     reflect: { get: () => undefined },
   };
   applyCommon(host, { defaultPreset: 'physicist', personas: { physicist: { text: '我是学霸' } }, oocRules: {}, systemApproval: false });
+  const personaOf = (a) => a.sections.find((s) => s.name === 'deployment:persona-prefix');
+  const selectPreset = (a, preset) => {
+    a.session.header.agentPreset = preset;
+    for (const fn of listeners['agent-preset/selected'] ?? []) fn(a.id, preset);
+  };
 
   t('人格段用 dsh 官方槽位 deployment:persona-prefix（遮蔽全局 personaPrefix，不再两段并存）', () => {
-    const persona = sections.find((s) => s.name === 'deployment:persona-prefix');
+    const persona = personaOf(agent);
     assert.ok(persona, sections.map((s) => s.name).join(','));
     assert.equal(persona.text(), '我是学霸');
     assert.ok(!sections.some((s) => s.name === 'deployment:persona'));
+  });
+
+  t('没有 Aemeath 人格的预设（standard / ptc / minimal / cordis）不占人格槽：不能用空文本遮掉预设自己的人格', () => {
+    assert.equal(personaOf(coder), undefined);
+    assert.ok(coder.sections.some((s) => s.name === 'aemeath:language'), '语言 / craft 等段照常挂');
+  });
+
+  t('会话改选预设（dsh 原地重组、不重建 agent）：人格槽随角色让出 / 重新占上', () => {
+    selectPreset(agent, 'standard');
+    assert.equal(personaOf(agent), undefined, '切到 standard 后让出槽位');
+    selectPreset(agent, 'physicist');
+    assert.equal(personaOf(agent)?.text(), '我是学霸', '切回 physicist 后重新占上');
+    selectPreset(coder, 'physicist');
+    assert.equal(personaOf(coder)?.text(), '我是学霸');
+  });
+
+  t('槽位已被同作用域占用（子代理带 persona 覆盖）：保留它，语言 / 关系线索等段照常挂', () => {
+    const child = makeAgent('a3', 'physicist');
+    const register = child.ctx.systemPrompt.section;
+    child.ctx.systemPrompt.section = (s) => {
+      if (s.name === 'deployment:persona-prefix') throw new Error('duplicate section "deployment:persona-prefix"');
+      return register(s);
+    };
+    for (const fn of listeners['agent/created'] ?? []) fn({ agent: child });
+    assert.equal(personaOf(child), undefined);
+    assert.ok(child.sections.some((s) => s.name === 'aemeath:language'));
+    assert.ok(child.contexts.some((c) => c.name === 'aemeath:relationship'));
   });
 
   t('关系线索走 systemPrompt.context（loop 负责去重、压缩后补发），不再手动 pre-step 注入', () => {

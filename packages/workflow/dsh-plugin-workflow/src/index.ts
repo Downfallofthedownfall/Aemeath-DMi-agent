@@ -271,6 +271,8 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
   }
 
   // ---- 分流 + 规范注入（agent/pre-step，仅 physicist） ----
+  /** 每个会话最近一次发解题规范的回合号（回合中途追问不重复发、不清计划）。 */
+  const solverTurns = new Map<string, number>();
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next();
     if (decision.kind === 'reject') return decision;
@@ -301,10 +303,17 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
     const route = routeQuery(query);
     if (route.kind !== 'plan') return decision;
 
+    // 解题规范每回合只发一次。回合中途追问（steer）再命中 plan 时，这一回合已经在按规范解题：
+    // 再发一遍只是重复进历史，更不能清计划 —— 模型接着原来的计划做，清空后下一次
+    // compute_verify 就会收到「缺计划」提示。只有这一回合还没进解题模式时才发、才清。
+    const sid = payload.agent.session.id;
+    if (payload.step > 1 && solverTurns.get(sid) === payload.turn) return decision;
+    solverTurns.set(sid, payload.turn);
+
     log(`preset=physicist 分流=plan（${route.reason}）：${query.slice(0, 30)}…`);
     // 新的解题回合从空计划开始：scratch 不清的话，上一题的步骤会混进这一题的计划
     // （SOLVER_PROMPT 每次都要求先列计划，所以这里清掉不会丢东西）
-    if (planScratch && memorySvc()) writePlan(payload.agent.session.id, []);
+    if (planScratch && memorySvc()) writePlan(sid, []);
     const injectMsg = createUserMessage({
       content: [{ type: 'text', text: SOLVER_PROMPT }],
       source: { kind: 'aemeath-workflow', form: 'notice', summary: `解题工作流已启用（${route.reason}）` },
@@ -343,6 +352,7 @@ export async function apply(ctx: Context, config: WorkflowConfig): Promise<void>
   // ⚠️ 不能挂 session/flush：那是每请求的持久化检查点，回合进行中也会触发，预算会被反复清零。
   ctx.on('session/disposed', (session) => {
     verifyCounts.delete(session.id);
+    solverTurns.delete(session.id);
   });
 
   // 注：mcp__control__*（键鼠/程序控制）的强制审批在 dsh-plugin-common（S4 修复），

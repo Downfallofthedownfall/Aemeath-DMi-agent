@@ -4,10 +4,9 @@
 //   1. 日志 [前缀] 约定（模块头注释块，日志带 [aemeath-common]）
 //   2. aemeath/version 冒烟工具（验证工具注册 + 会话日志）
 //   3. 双人格注册：agent/created → agent 作用域 shadowing 人格段
-//      （deployment:persona-prefix 槽，按 agent.id 选文本；遮蔽全局 personaPrefix）
-//   4. OOC 规则层：agent/pre-step 检查上一轮 assistant 输出，
-//      命中角色禁止模式 → [OOC] 日志 + steer 纠偏（规则函数纯函数，
-//      可单测；LLM 判定层留待 M6）
+//      （deployment:persona-prefix 槽，只给有 Aemeath 人格的角色占；其余预设保留自己的人格）
+//   4. OOC 纠偏：agent/turn-stopping 检查本回合最终回答 —— 先规则层（禁止模式），
+//      没命中再按开关走 LLM 判定层；越界 → [OOC] 日志 + 同回合 steer 重答（每回合最多一次）
 //   5. 行为原则段（aemeath:craft，order=2）：跨角色通用的 prompt-craft，
 //      集中承载"诚实不编造/精炼/工具调用后/被指正/争议立场/拒绝方式/
 //      情感聊天格式/关怀不诊断"；persona 只保留角色专属内容（借 Claude 提示原则）。
@@ -811,40 +810,58 @@ export function markOncePerTurn(seen: Map<string, number>, key: string, max = 20
   return true;
 }
 
-/** OOC 规则层需要的最小 agent 形状（便于单测用假对象驱动）。 */
+/** OOC 纠偏需要的最小 agent 形状（便于单测用假对象驱动）。 */
 export interface OocAgentLike {
   id: string;
   session: { deriveMessages(): readonly { role?: string; content?: unknown }[] };
   steer(message: ReturnType<typeof oocCorrectionMessage>): void;
 }
 
+/** LLM 判定层：判这条回答越没越界。越界返回原因，没越界 / 判不了返回 null（绝不抛）。 */
+export type OocJudge = (input: { reply: string; preset: string | undefined; signal: AbortSignal }) => Promise<{ reason: string } | null>;
+
 export interface OocRulesOptions {
   /** 规则层开关（volatile，每次读最新值）。 */
   enabled: () => boolean;
   /** 本会话的角色与禁止模式。 */
   rulesFor: (session: unknown) => { preset: string | undefined; forbidPatterns: readonly string[] };
-  /** 与 LLM 判定层共用的「本回合已纠偏」登记，key = `${agent.id}:${turn}`。 */
+  /** 「本回合已纠偏」登记（规则层与 LLM 判定层共用），key = `${agent.id}:${turn}`。 */
   steered: Map<string, number>;
+  /** 可选的 LLM 判定层：规则层没命中时再判同一条回答（开关 volatile，每次读最新值）。 */
+  judge?: { enabled: () => boolean; check: OocJudge };
 }
 
 /**
- * OOC 规则层：挂在 `agent/turn-stopping`（回合关闭前）。
+ * OOC 纠偏：挂在 `agent/turn-stopping`（回合关闭前），检查本回合的**最终回答**。
  *
  * 早先挂在下一回合的 `agent/pre-step`、检查的是上一回合的回答——用户的新问题先被回答，
  * 纠偏才追上来。0.2.x 的 turn-stopping 正是为此设计的：监听器发现问题就 steer，
  * loop 看到新的 next-step 输入会在**同一回合**再跑一步让模型重答。
- * 每回合最多纠偏一次：重答后再次进入 turn-stopping 时直接放行，回合正常关闭（不会死循环）。
+ *
+ * 先规则层（禁止模式，免费），没命中再走 LLM 判定层。判定层也在这里 await：
+ * ⚠️ 早先判定层挂在 session/event 上异步判「回合里第一条 assistant 消息」——
+ *   · 判的常是工具调用前的过渡文本，不是最终回答；
+ *   · 结果回来时回合多半已关，steer 会唤醒 agent 另开一回合重答，新回合换了 turn 号又判一次，
+ *     模型一直被判越界就一轮接一轮地自动重答；
+ *   · 它在工具循环中途纠偏时占掉了本回合的额度，最终回答就不再过规则层。
+ *   turn-stopping 被 loop 等待，判完才关回合；用户点停止（signal）立刻中止判定、不再 steer。
+ *
+ * 每回合最多纠偏一次：重答后再次进入 turn-stopping 时直接放行，回合正常关闭（不会死循环）；
+ * 判定层每回合也最多调一次（防重复扣费）。
  */
 export function installOocRules(
-  ctx: { on(name: 'agent/turn-stopping', listener: (payload: { agent: OocAgentLike; turn: number }) => void | Promise<void>): unknown },
+  ctx: { on(name: 'agent/turn-stopping', listener: (payload: { agent: OocAgentLike; turn: number; signal?: AbortSignal }) => void | Promise<void>): unknown },
   opts: OocRulesOptions,
 ): void {
-  ctx.on('agent/turn-stopping', ({ agent, turn }) => {
-    if (!opts.enabled()) return;
-    const { preset, forbidPatterns } = opts.rulesFor(agent.session);
-    if (!forbidPatterns.length) return;
+  const judged = new Map<string, number>();
+  ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
+    const rulesOn = opts.enabled();
+    const judgeOn = opts.judge?.enabled() ?? false;
+    if (!rulesOn && !judgeOn) return;
     const key = `${agent.id}:${turn}`;
     if (opts.steered.has(key)) return;
+    const { preset, forbidPatterns } = opts.rulesFor(agent.session);
+    if (!judgeOn && !forbidPatterns.length) return;
     let reply = '';
     try {
       reply = lastAssistantText(agent.session.deriveMessages());
@@ -852,14 +869,38 @@ export function installOocRules(
       warn(`读取会话日志失败: ${(e as Error).message}`);
       return;
     }
-    const violation = checkOoc(reply, [...forbidPatterns]);
-    if (!violation) return;
-    markOncePerTurn(opts.steered, key);
-    log(`[OOC] preset=${preset} 命中禁止模式 pattern=${violation.pattern} matched=${violation.matched.slice(0, 40)} turn=${turn} → 同回合 steer 重答`);
+    if (!reply) return;
+
+    // ① 规则层
+    const violation = rulesOn && forbidPatterns.length ? checkOoc(reply, [...forbidPatterns]) : null;
+    if (violation) {
+      markOncePerTurn(opts.steered, key);
+      log(`[OOC] preset=${preset} 命中禁止模式 pattern=${violation.pattern} matched=${violation.matched.slice(0, 40)} turn=${turn} → 同回合 steer 重答`);
+      agent.steer(
+        oocCorrectionMessage(
+          `（系统提示）你刚才的回答不符合角色设定（命中禁止项 ${violation.pattern}）。请立即修正：保持角色，不要使用被禁止的表达，直接重答。`,
+          `OOC 纠偏：${violation.pattern}`,
+        ),
+      );
+      return;
+    }
+
+    // ② LLM 判定层（每回合最多判一次）
+    if (!judgeOn || !opts.judge || !markOncePerTurn(judged, key)) return;
+    let verdict: { reason: string } | null = null;
+    try {
+      verdict = await opts.judge.check({ reply, preset, signal: signal ?? new AbortController().signal });
+    } catch {
+      verdict = null; // 判定失败静默（不影响对话）
+    }
+    // 判定期间用户点了停止：回合已中止，这时 steer 会被当成下一回合的输入
+    if (!verdict || signal?.aborted) return;
+    if (!markOncePerTurn(opts.steered, key)) return;
+    log(`[OOC-LLM] preset=${preset} 越界（${verdict.reason}）turn=${turn} → 同回合 steer 重答`);
     agent.steer(
       oocCorrectionMessage(
-        `（系统提示）你刚才的回答不符合角色设定（命中禁止项 ${violation.pattern}）。请立即修正：保持角色，不要使用被禁止的表达，直接重答。`,
-        `OOC 纠偏：${violation.pattern}`,
+        `（系统提示）你刚才的回答偏离了角色（${verdict.reason}）。请立即修正：保持角色，直接重答。`,
+        'OOC 纠偏（LLM 判定）',
       ),
     );
   });
@@ -1234,6 +1275,40 @@ export function apply(ctx: Context, config: CommonConfig): void {
     }
   };
 
+  /**
+   * 人格槽位（`deployment:persona-prefix`，dsh-system-prompt 导出）：agent 作用域的同名段**遮蔽**
+   * 更远作用域的那段 —— 全局的 personaPrefix，以及预设自己的人格。
+   *
+   * ⚠️ 只给有 Aemeath 人格的角色占这个槽。预设的 dsh-persona 行（web-app 自带的 standard / ptc /
+   *   minimal / cordis 都有）挂在预设作用域，也就是 agent 作用域的父作用域；agent 作用域的同名段
+   *   离得最近、一定胜出。角色没有 Aemeath 人格时还占着槽，personaTextFor 返回 ''，就是用空文本把
+   *   预设人格整段遮掉（minimal 的 complete:true 也一起没了）。
+   *   所以按角色挂 / 撤：挂载时判一次；会话改选预设时 dsh 原地重组、不重建 agent，
+   *   跟 agent-preset/selected 再判一次。
+   */
+  const personaSlots = new Map<string, () => void>();
+  const applyPersonaSlot = (agent: { id: string; ctx: Context; session: unknown }, role: string | undefined): void => {
+    const wanted = !!config.personas?.[role ?? ''];
+    const current = personaSlots.get(agent.id);
+    if (wanted && !current) {
+      try {
+        const dispose = agent.ctx.systemPrompt.section({
+          name: PERSONA_PREFIX_SECTION,
+          order: 0,
+          text: () => personaTextFor(agent),
+        });
+        personaSlots.set(agent.id, dispose);
+      } catch (e) {
+        // 同一作用域里已经有人格段（如子代理带了 persona 覆盖）：保留它，Aemeath 不抢
+        warn(`人格槽位已被占用，保留现有人格（agent=${agent.id} role=${role}）: ${(e as Error).message}`);
+      }
+    } else if (!wanted && current) {
+      current();
+      personaSlots.delete(agent.id);
+      log(`role=${role}（${agent.id}）没有 Aemeath 人格：让出人格槽位，用预设自己的人格`);
+    }
+  };
+
   const mountPersona = (agent: { id: string; ctx: Context; session: { header?: unknown } }): void => {
     applyToolIsolation(agent, resolvePresetCompat(ctx, agent.session) ?? config.defaultPreset);
     if (mountedAgentPersonas.has(agent.id)) {
@@ -1248,19 +1323,12 @@ export function apply(ctx: Context, config: CommonConfig): void {
     const role = roleForAgent(agent.session);
     const persona = config.personas?.[role ?? ''];
     log(`人格路由: agent=${agent.id} role=${role || '(未解析→' + (config.defaultPreset ?? '无') + ')'} defaultPreset=${config.defaultPreset} personaFile=${persona?.file ?? '(未匹配，等实时角色)'}`);
+    // persona 段（A1 稳定核心）：文本来自可缓存的稳定字符串（personaTextFor 按
+    // role+locale 缓存），每次 assembly 命中缓存返回同一串；切换 locale 时 cache-miss 重新读文件。
+    // 段名用 dsh 官方的人格槽位：早先叫 `deployment:persona`，与 profile 的 personaPrefix 两段并存。
+    // 只在角色有 Aemeath 人格时占槽（见 applyPersonaSlot），单独 try：槽位冲突不能连累下面几段。
+    applyPersonaSlot(agent, role);
     try {
-      // persona 段（A1 稳定核心）：文本来自可缓存的稳定字符串（personaTextFor 按
-      // role+locale 缓存），每次 assembly 命中缓存返回同一串；切换实时角色/locale 时
-      // cache-miss 重新读文件。跟随前端实时角色（agent-presets.default），切换即生效。
-      //
-      // 段名用 dsh 官方的人格槽位 `deployment:persona-prefix`（dsh-system-prompt 导出）：
-      // agent 作用域的同名段会**遮蔽**全局那段（profile 的 personaPrefix）。早先叫
-      // `deployment:persona`，两段并存 —— personaPrefix 一旦填了就是两份人格。
-      agent.ctx.systemPrompt.section({
-        name: PERSONA_PREFIX_SECTION,
-        order: 0,
-        text: () => personaTextFor(agent),
-      });
       // 语言指令 section（order 紧贴 persona 之后）：每次 assembly 求值，
       // 读前端上报的 aemeath-ui.locale —— 前端切语言后无需重挂 agent，下一条回复即生效。
       agent.ctx.systemPrompt.section({
@@ -1315,57 +1383,34 @@ export function apply(ctx: Context, config: CommonConfig): void {
   ctx.on('agent/disposed', ({ agent }) => {
     mountedAgentPersonas.delete(agent.id);
     toolRestrictions.delete(agent.id);
+    personaSlots.delete(agent.id); // 段本身随 agent 作用域一起释放
   });
   // 空白会话改选角色：dsh 只重组 preset、不重建 agent（事件由 dsh-agent-preset-registry 发出）
   (ctx as unknown as { on(name: string, cb: (sessionId: string, preset: string) => void): void }).on(
     'agent-preset/selected',
     (sessionId, preset) => {
       const agent = ctx.agents.get(sessionId as never);
-      if (agent) applyToolIsolation(agent, preset);
+      if (!agent) return;
+      applyToolIsolation(agent, preset);
+      applyPersonaSlot(agent, preset); // 没配 personas 的 profile 这里是空操作
     },
   );
 
   // （2.5 关系线索已并入 mountPersona 的 systemPrompt.context，见那里的注释）
 
-  // ---- 3) OOC 规则层（agent/turn-stopping：回合关闭前检查本回合回答，同回合重答） ----
+  // ---- 3) OOC 纠偏（agent/turn-stopping：回合关闭前检查本回合最终回答，同回合重答） ----
   // 规则层与 LLM 判定层共用：每个 `${agent.id}:${turn}` 最多纠偏一次（agent.id === session.id）
-  const steeredTurns = new Map<string, number>();
-  /** LLM 判定层「本回合已判定过」（只防重复扣费，不代表已纠偏）。 */
-  const llmJudgedTurns = new Map<string, number>();
-  installOocRules(ctx as unknown as Parameters<typeof installOocRules>[0], {
-    enabled: () => runtime.oocRulesEnabled,
-    rulesFor: (session) => {
-      const preset = resolvePresetCompat(ctx, session) ?? config.defaultPreset;
-      return { preset, forbidPatterns: config.oocRules?.[preset ?? '']?.forbidPatterns ?? [] };
-    },
-    steered: steeredTurns,
-  });
-
-  log('OOC 规则层已挂载（agent/turn-stopping）');
-
-  // ---- 4) OOC LLM 判定层（M6，默认关；assistant 回复后异步判定越界 → steer 纠偏） ----
-  // ⚠️ 必须无条件挂载、每次调用时再查开关：早先只在启动时开着才挂，
-  //   于是在设置页打开开关后要重启才生效（开关本身是 volatile，插件不会重新 apply）。
+  //
+  // LLM 判定层（M6，默认关）：规则层没命中时判同一条回答。
+  // ⚠️ 开关每次调用时再查（volatile）：早先只在启动时开着才挂，设置页打开开关后要重启才生效。
+  //    判定也在 turn-stopping 里等完（理由见 installOocRules）；用户点停止时 signal 立刻中止请求。
   const oocLlm = config.oocLlm ?? { enabled: false, apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-v4-flash' };
-  ctx.on('session/event', async (session, event) => {
+  const judgeReply: OocJudge = async ({ reply, preset, signal }) => {
+    if (!preset) return null;
+    const apiKey = oocLlm.apiKey || (await resolveCredential(ctx, 'DEEPSEEK_API_KEY'));
+    if (!apiKey) return null; // 无可用凭据：判定层静默跳过
+    const personaName = preset === 'aemeath' ? '爱弥斯（桌宠，活泼俏皮，不讲物理公式）' : 'physicist（物理学霸，严谨专业，不卖萌）';
     try {
-      if (!runtime.oocLlmEnabled) return;
-      if (event.type !== 'assistant/message') return;
-      const preset = resolvePresetCompat(ctx, session) ?? config.defaultPreset;
-      if (!preset) return;
-      const text = (event.data.message?.content ?? [])
-        .map((b: { type?: string; text?: string }) => (b.type === 'text' ? b.text ?? '' : ''))
-        .join('')
-        .trim();
-      if (!text) return;
-      const personaName = preset === 'aemeath' ? '爱弥斯（桌宠，活泼俏皮，不讲物理公式）' : 'physicist（物理学霸，严谨专业，不卖萌）';
-      const apiKey = oocLlm.apiKey || (await resolveCredential(ctx, 'DEEPSEEK_API_KEY'));
-      if (!apiKey) return; // 无可用凭据：判定层静默跳过
-      // 每回合最多判定一次（防重复扣费）。判定记账与「已纠偏」分开：早先共用一张表、
-      // 在判定前就登记，开了 LLM 层后规则层在 turn-stopping 永远看到「已处理」而跳过。
-      const llmTurnKey = `${session.id}:${(event.data as { turn?: number }).turn ?? 0}`;
-      if (steeredTurns.has(llmTurnKey)) return; // 规则层本回合已纠偏
-      if (!markOncePerTurn(llmJudgedTurns, llmTurnKey)) return;
       const resp = await fetch(`${oocLlm.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
@@ -1373,33 +1418,34 @@ export function apply(ctx: Context, config: CommonConfig): void {
           model: oocLlm.model,
           messages: [
             { role: 'system', content: '你是角色一致性判定器。判断回复是否符合角色设定，只输出 JSON：{"ooc": true/false, "reason": "简要原因"}' },
-            { role: 'user', content: `角色：${personaName}\n回复：${text.slice(0, 600)}` },
+            { role: 'user', content: `角色：${personaName}\n回复：${reply.slice(0, 600)}` },
           ],
           response_format: { type: 'json_object' },
           max_tokens: 120,
           temperature: 0,
         }),
-        signal: AbortSignal.timeout(15000),
+        // 回合的中止信号 ∪ 15s 超时：用户点停止不用等判定超时
+        signal: toolSignal(signal, 15_000),
       });
-      if (!resp.ok) return;
+      if (!resp.ok) return null;
       const data = (await resp.json()) as { choices?: { message?: { content?: string } }[] };
       const parsed = JSON.parse(data.choices?.[0]?.message?.content ?? '{}') as { ooc?: boolean; reason?: string };
-      if (parsed.ooc) {
-        log(`[OOC-LLM] preset=${preset} 越界（${parsed.reason}）→ steer 纠偏`);
-        const agent = ctx.agents.get(session.id);
-        // 判定是异步回来的：规则层可能已在等待期间纠偏过本回合，别再叠一条
-        if (agent && markOncePerTurn(steeredTurns, llmTurnKey)) {
-          agent.steer(
-            oocCorrectionMessage(
-              `（系统提示）你刚才的回答偏离了角色（${parsed.reason}）。请立即修正：保持角色，直接重答。`,
-              'OOC 纠偏（LLM 判定）',
-            ),
-          );
-        }
-      }
+      return parsed.ooc ? { reason: String(parsed.reason ?? '') } : null;
     } catch {
-      /* OOC LLM 判定失败静默（不影响对话） */
+      return null; // OOC LLM 判定失败静默（不影响对话）
     }
+  };
+
+  const steeredTurns = new Map<string, number>();
+  installOocRules(ctx as unknown as Parameters<typeof installOocRules>[0], {
+    enabled: () => runtime.oocRulesEnabled,
+    rulesFor: (session) => {
+      const preset = resolvePresetCompat(ctx, session) ?? config.defaultPreset;
+      return { preset, forbidPatterns: config.oocRules?.[preset ?? '']?.forbidPatterns ?? [] };
+    },
+    steered: steeredTurns,
+    judge: { enabled: () => runtime.oocLlmEnabled, check: judgeReply },
   });
-  log('OOC LLM 判定层已挂载（session/event，开关实时生效）');
+
+  log('OOC 纠偏已挂载（agent/turn-stopping：规则层 + LLM 判定层，开关实时生效）');
 }

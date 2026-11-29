@@ -1225,9 +1225,11 @@ export async function apply(ctx: Context, config: MemoryConfig): Promise<void> {
         break;
       }
     }
-    // 注入的消息会留在会话历史里，每轮都发同一批只是涨上下文：同一条隔 N 轮才再发
+    // 注入的消息会留在会话历史里，每轮都发同一批只是涨上下文：同一条隔 N 轮才再发。
+    // 「轮」按回合计：回合中途追问（step > 1）沿用本回合的编号，不另算一轮 ——
+    // 否则一回合里追问两次，节流就提前两轮到期。
     const sid = payload.agent.session.id;
-    const turnNo = (recallTurns.get(sid) ?? 0) + 1;
+    const turnNo = payload.step === 1 ? (recallTurns.get(sid) ?? 0) + 1 : (recallTurns.get(sid) ?? 1);
     recallTurns.set(sid, turnNo);
     const seen = recallSeen.get(sid) ?? new Map<string, number>();
     recallSeen.set(sid, seen);

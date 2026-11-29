@@ -447,6 +447,21 @@ await t('回合中途追问（steer，step > 1 且带用户新输入）→ 照�
   assert.match(text, /量子力学/);
 });
 
+await t('召回节流按回合计：同一回合里追问再多次，也不会把刚发过的记忆提前再发', async () => {
+  const h = makeHarness();
+  await h.start(baseConfig());
+  await runTurn(h, 's1', '记住，我最喜欢量子力学', '好的');
+  const first = await preStep(h, { agent: { session: makeSession('s11') }, step: 1 }, '量子力学');
+  assert.match(JSON.stringify(first.messages), /关于用户的记忆/);
+  // 早先每次注入都把「轮次」+1：一回合里追问 20 次（= RECALL_REINJECT_TURNS），节流就到期了
+  for (let step = 2; step <= 21; step++) {
+    const steer = await preStep(h, { agent: { session: makeSession('s11') }, step }, '量子力学还有什么要注意的？');
+    assert.doesNotMatch(JSON.stringify(steer.messages), /关于用户的记忆/, `第 ${step} 步的追问不该重发同一条记忆`);
+  }
+  const nextTurn = await preStep(h, { agent: { session: makeSession('s11') }, step: 1 }, '量子力学');
+  assert.doesNotMatch(JSON.stringify(nextTurn.messages), /关于用户的记忆/, '下一回合才第 2 轮，远没到重发间隔');
+});
+
 // ——————————————————————————————————————————————
 // 5) T3：真 runConsolidation（手动入口 + 配置闸门）
 // ——————————————————————————————————————————————
